@@ -34,6 +34,7 @@ docker run -d -p 1080:1080 \
 docker run -d -p 1080:1080 -p 3128:3128 \
   -e UPSTREAM_PROXY="https://username:password@upstream.example.com:443" \
   gsmlg/pac-server:latest -h ":1080" -l ":3128" -s "PROXY 127.0.0.1:3128"
+
 # Run with TOML config file
 pac-server --config /path/to/config.toml
 
@@ -116,12 +117,121 @@ Both `domains.txt` and `noproxy.txt` support **auto-reload** — changes are pic
 # Download latest gfwlist.txt and build binary
 make download && make build
 
+# Install proxy-server binary to ~/.local/bin/proxy-server
+make install
+
 # Build Docker image
 docker build -t gsmlg/pac-server .
 ```
 
 > **Note:** `gfwlist.pac` is generated from upstream gfwlist — do not hand-edit it.
 > Run `make update-gfwlist` to regenerate.
+
+## macOS Setup (`launchctl`)
+
+### 1. Install binary
+
+```bash
+make install
+# Installs to ~/.local/bin/proxy-server
+```
+
+### 2. Create config file
+
+Create `~/.config/pac-server/config.toml` (with `chmod 600` to protect upstream credentials):
+
+```bash
+mkdir -p ~/.config/pac-server ~/.local/state/proxy-server
+cp config.toml.example ~/.config/pac-server/config.toml
+chmod 600 ~/.config/pac-server/config.toml
+```
+
+Edit `~/.config/pac-server/config.toml` with your upstream HTTPS proxy and credentials:
+
+```toml
+[pac]
+listen = ":1080"
+proxy = "PROXY 127.0.0.1:3128"
+gfwlist = "gfwlist.txt"
+domains = "domains.txt"
+noproxy = "noproxy.txt"
+
+[proxy]
+listen = ":3128"
+upstream = "https://upstream.example.com:443"
+username = "your-username"
+password = "your-password"
+insecure = false
+```
+
+Optional custom domain rules can also be placed in `~/.config/pac-server/domains.txt` and `~/.config/pac-server/noproxy.txt` (auto-reloaded without restarting).
+
+### 3. Create LaunchAgent plist
+
+You can generate and validate both `config.toml` (if missing) and `~/Library/LaunchAgents/com.gsmlg.proxy-server.plist` from [`com.gsmlg.proxy-server.plist.example`](com.gsmlg.proxy-server.plist.example) with:
+
+```bash
+make install-launchd
+```
+
+Or create `~/Library/LaunchAgents/com.gsmlg.proxy-server.plist` manually (replace `<USER>` with your macOS username):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.gsmlg.proxy-server</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/<USER></string>
+    <key>XDG_CONFIG_HOME</key>
+    <string>/Users/<USER>/.config</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/<USER>/.local/bin/proxy-server</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>WorkingDirectory</key>
+  <string>/Users/<USER>/.config/pac-server</string>
+  <key>StandardOutPath</key>
+  <string>/Users/<USER>/.local/state/proxy-server/proxy-server.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/<USER>/.local/state/proxy-server/proxy-server.err.log</string>
+</dict>
+</plist>
+```
+
+### 4. Manage with `launchctl`
+
+```bash
+# Validate plist
+plutil -lint ~/Library/LaunchAgents/com.gsmlg.proxy-server.plist
+
+# Load and start service
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gsmlg.proxy-server.plist
+
+# Restart after editing config.toml
+launchctl kickstart -k gui/$(id -u)/com.gsmlg.proxy-server
+
+# Check status and logs
+launchctl print gui/$(id -u)/com.gsmlg.proxy-server
+tail -f ~/.local/state/proxy-server/proxy-server.err.log
+
+# Stop and unload service
+launchctl bootout gui/$(id -u)/com.gsmlg.proxy-server
+```
+
+### 5. Configure macOS System Proxy
+
+- **PAC mode** (recommended): System Settings -> Network -> Proxies -> **Automatic Proxy Configuration**, set URL to `http://127.0.0.1:1080/`
+- **Global HTTP/HTTPS proxy mode**: set Web Proxy (HTTP) and Secure Web Proxy (HTTPS) to `127.0.0.1:3128` (no authentication required locally)
 
 ## Release Artifacts
 
