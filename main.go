@@ -25,6 +25,7 @@ var (
 	proxyListen      string
 	upstreamProxy    string
 	upstreamInsecure bool
+	pacRouting       bool
 	proxyServer      string
 	printHosts       bool
 	gfwlistPath      string
@@ -45,6 +46,7 @@ type runtimeOptions struct {
 	ProxyListen      string
 	UpstreamProxy    string
 	UpstreamInsecure bool
+	PACRouting       bool
 	ProxyServer      string
 	PrintHosts       bool
 	GFWListPath      string
@@ -56,6 +58,7 @@ func defaultRuntimeOptions() runtimeOptions {
 	return runtimeOptions{
 		Host:        ":1080",
 		ProxyListen: ":3128",
+		PACRouting:  true,
 		ProxyServer: "PROXY 127.0.0.1:3128",
 		GFWListPath: defaultGFWListPath,
 		DomainsPath: defaultDomainsPath,
@@ -123,6 +126,9 @@ func resolveOptions(
 		if cfg.Proxy.Insecure != nil {
 			opts.UpstreamInsecure = *cfg.Proxy.Insecure
 		}
+		if cfg.Proxy.PACRouting != nil {
+			opts.PACRouting = *cfg.Proxy.PACRouting
+		}
 	}
 
 	if v, ok := lookupEnv("UPSTREAM_PROXY"); ok && strings.TrimSpace(v) != "" {
@@ -134,6 +140,13 @@ func resolveOptions(
 			return opts, "", fmt.Errorf("invalid UPSTREAM_INSECURE %q: %w", v, err)
 		}
 		opts.UpstreamInsecure = b
+	}
+	if v, ok := lookupEnv("PROXY_PAC_ROUTING"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return opts, "", fmt.Errorf("invalid PROXY_PAC_ROUTING %q: %w", v, err)
+		}
+		opts.PACRouting = b
 	}
 
 	if setFlags["h"] {
@@ -147,6 +160,9 @@ func resolveOptions(
 	}
 	if setFlags["k"] {
 		opts.UpstreamInsecure = cli.UpstreamInsecure
+	}
+	if setFlags["r"] {
+		opts.PACRouting = cli.PACRouting
 	}
 	if setFlags["s"] {
 		opts.ProxyServer = cli.ProxyServer
@@ -173,6 +189,7 @@ func init() {
 	flag.StringVar(&proxyListen, "l", ":3128", "Set local proxy server listen address, default is ':3128' (active when upstream is set).")
 	flag.StringVar(&upstreamProxy, "u", "", "Set upstream HTTPS/HTTP proxy URL (e.g. 'https://user:pass@host:443'). Can also be set via UPSTREAM_PROXY.")
 	flag.BoolVar(&upstreamInsecure, "k", false, "Skip TLS certificate verification when connecting to upstream HTTPS proxy. Can also be set via UPSTREAM_INSECURE.")
+	flag.BoolVar(&pacRouting, "r", true, "Route only PAC-matched domains through upstream proxy and send all other traffic direct. Can also be set via PROXY_PAC_ROUTING.")
 	flag.StringVar(&proxyServer, "s", "PROXY 127.0.0.1:3128", "Set proxy server address, default is 'PROXY 127.0.0.1:3128'.")
 	flag.BoolVar(&printHosts, "p", false, "Print parsed hosts and exit.")
 	flag.StringVar(&gfwlistPath, "g", defaultGFWListPath, "Path to gfwlist.txt (base64 or plain text). If missing and default path is used, embedded gfwlist is used.")
@@ -190,11 +207,12 @@ type pacService struct {
 }
 
 type cachedPAC struct {
-	key  string
-	body []byte
+	key     string
+	body    []byte
+	matcher *proxy.DomainMatcher
 }
 
-func (s *pacService) loadPAC() ([]byte, error) {
+func (s *pacService) ensureLoaded() (*cachedPAC, error) {
 	key, err := s.cacheKey()
 	if err != nil {
 		return nil, err
@@ -202,9 +220,9 @@ func (s *pacService) loadPAC() ([]byte, error) {
 
 	s.mu.RLock()
 	if s.cached != nil && s.cached.key == key {
-		body := append([]byte(nil), s.cached.body...)
+		cached := s.cached
 		s.mu.RUnlock()
-		return body, nil
+		return cached, nil
 	}
 	s.mu.RUnlock()
 
@@ -222,16 +240,35 @@ func (s *pacService) loadPAC() ([]byte, error) {
 	}
 
 	pac := []byte(pacgen.GeneratePAC(noproxyDomains, customDomains, gfwDomains, s.proxy))
+	matcher := proxy.NewDomainMatcher(noproxyDomains, customDomains, gfwDomains)
+
+	entry := &cachedPAC{
+		key:     key,
+		body:    append([]byte(nil), pac...),
+		matcher: matcher,
+	}
 
 	s.mu.Lock()
-	if s.cached == nil {
-		s.cached = &cachedPAC{}
-	}
-	s.cached.key = key
-	s.cached.body = append([]byte(nil), pac...)
+	s.cached = entry
 	s.mu.Unlock()
 
-	return pac, nil
+	return entry, nil
+}
+
+func (s *pacService) loadPAC() ([]byte, error) {
+	entry, err := s.ensureLoaded()
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), entry.body...), nil
+}
+
+func (s *pacService) ShouldProxy(host string) (bool, error) {
+	entry, err := s.ensureLoaded()
+	if err != nil {
+		return false, err
+	}
+	return entry.matcher.Match(host), nil
 }
 
 func (s *pacService) loadDomains() ([]string, error) {
@@ -423,6 +460,7 @@ func main() {
 		ProxyListen:      proxyListen,
 		UpstreamProxy:    upstreamProxy,
 		UpstreamInsecure: upstreamInsecure,
+		PACRouting:       pacRouting,
 		ProxyServer:      proxyServer,
 		PrintHosts:       printHosts,
 		GFWListPath:      gfwlistPath,
@@ -479,7 +517,16 @@ func main() {
 		if err != nil {
 			log.Fatalf("invalid upstream proxy config: %v", err)
 		}
-		relay, err := proxy.NewRelay(cfg)
+		var relayOpts []proxy.Option
+		routingMode := "all"
+		if opts.PACRouting {
+			if _, err := service.ensureLoaded(); err != nil {
+				log.Fatalf("failed to load PAC rules for proxy routing: %v", err)
+			}
+			relayOpts = append(relayOpts, proxy.WithMatcher(service))
+			routingMode = "pac"
+		}
+		relay, err := proxy.NewRelay(cfg, relayOpts...)
 		if err != nil {
 			log.Fatalf("failed to initialize proxy relay: %v", err)
 		}
@@ -491,7 +538,7 @@ func main() {
 			ReadHeaderTimeout: 30 * time.Second,
 			MaxHeaderBytes:    1 << 20,
 		}
-		log.Printf("Proxy relay server start at %s -> upstream %s (insecure=%v)", opts.ProxyListen, cfg.RedactedUpstream(), cfg.InsecureTLS)
+		log.Printf("Proxy relay server start at %s -> upstream %s (mode=%s, insecure=%v)", opts.ProxyListen, cfg.RedactedUpstream(), routingMode, cfg.InsecureTLS)
 	}
 
 	log.Printf("PAC server start at %s", opts.Host)

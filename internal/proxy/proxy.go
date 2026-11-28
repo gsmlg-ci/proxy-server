@@ -18,6 +18,100 @@ import (
 
 const defaultDialTimeout = 30 * time.Second
 
+// Matcher decides whether a destination host should use the upstream proxy.
+// Returning true routes traffic through upstream; false sends it direct.
+type Matcher interface {
+	ShouldProxy(host string) (bool, error)
+}
+
+// DomainMatcher evaluates hosts using the same precedence as the generated PAC:
+// 1. noProxy domains always return false (DIRECT)
+// 2. custom and gfwlist domains return true (upstream proxy)
+// 3. all other hosts return false (DIRECT)
+type DomainMatcher struct {
+	noProxy map[string]struct{}
+	proxy   map[string]struct{}
+}
+
+// NewDomainMatcher builds an O(labels) domain matcher from PAC domain lists.
+func NewDomainMatcher(noProxyDomains, customDomains, gfwlistDomains []string) *DomainMatcher {
+	noProxySet := make(map[string]struct{}, len(noProxyDomains))
+	for _, d := range noProxyDomains {
+		if norm := normalizeMatchDomain(d); norm != "" {
+			noProxySet[norm] = struct{}{}
+		}
+	}
+
+	proxySet := make(map[string]struct{}, len(customDomains)+len(gfwlistDomains))
+	for _, d := range customDomains {
+		if norm := normalizeMatchDomain(d); norm != "" {
+			proxySet[norm] = struct{}{}
+		}
+	}
+	for _, d := range gfwlistDomains {
+		if norm := normalizeMatchDomain(d); norm != "" {
+			proxySet[norm] = struct{}{}
+		}
+	}
+
+	return &DomainMatcher{
+		noProxy: noProxySet,
+		proxy:   proxySet,
+	}
+}
+
+// Match returns true if host matches the proxy rules (and is not excluded by noProxy).
+func (m *DomainMatcher) Match(host string) bool {
+	if m == nil {
+		return false
+	}
+	h := extractHost(host)
+	if h == "" {
+		return false
+	}
+	if matchSuffixSet(m.noProxy, h) {
+		return false
+	}
+	return matchSuffixSet(m.proxy, h)
+}
+
+func normalizeMatchDomain(d string) string {
+	return strings.Trim(strings.ToLower(strings.TrimSpace(d)), ".")
+}
+
+func extractHost(hostport string) string {
+	s := strings.TrimSpace(hostport)
+	if s == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	return strings.TrimSuffix(strings.ToLower(s), ".")
+}
+
+func matchSuffixSet(set map[string]struct{}, host string) bool {
+	if len(set) == 0 {
+		return false
+	}
+	cur := host
+	for {
+		if _, ok := set[cur]; ok {
+			return true
+		}
+		idx := strings.IndexByte(cur, '.')
+		if idx < 0 {
+			return false
+		}
+		cur = cur[idx+1:]
+		if cur == "" {
+			return false
+		}
+	}
+}
+
 // Config holds the parsed upstream proxy configuration.
 type Config struct {
 	UpstreamURL  *url.URL
@@ -82,17 +176,30 @@ func (c *Config) RedactedUpstream() string {
 	return c.UpstreamURL.Redacted()
 }
 
-// Relay is an unauthenticated local HTTP/HTTPS proxy that forwards all requests
-// and CONNECT tunnels to an authenticated upstream HTTPS/HTTP proxy.
+// Option configures optional Relay behavior.
+type Option func(*Relay)
+
+// WithMatcher enables PAC-based split routing: matched hosts go through the
+// upstream proxy, and unmatched hosts are connected directly from the local proxy.
+func WithMatcher(m Matcher) Option {
+	return func(r *Relay) {
+		r.matcher = m
+	}
+}
+
+// Relay is an unauthenticated local HTTP/HTTPS proxy that routes traffic to an
+// authenticated upstream HTTPS/HTTP proxy (for all requests or only PAC-matched hosts).
 type Relay struct {
-	cfg             *Config
-	transport       *http.Transport
-	dialer          *net.Dialer
-	upstreamTLSConf *tls.Config
+	cfg               *Config
+	matcher           Matcher
+	upstreamTransport *http.Transport
+	directTransport   *http.Transport
+	dialer            *net.Dialer
+	upstreamTLSConf   *tls.Config
 }
 
 // NewRelay constructs a proxy Relay from a validated Config.
-func NewRelay(cfg *Config) (*Relay, error) {
+func NewRelay(cfg *Config, opts ...Option) (*Relay, error) {
 	if cfg == nil || cfg.UpstreamURL == nil {
 		return nil, errors.New("proxy config is required")
 	}
@@ -102,7 +209,7 @@ func NewRelay(cfg *Config) (*Relay, error) {
 		KeepAlive: 30 * time.Second,
 	}
 
-	transport := &http.Transport{
+	upstreamTransport := &http.Transport{
 		Proxy:                 http.ProxyURL(cfg.UpstreamURL),
 		DialContext:           dialer.DialContext,
 		MaxIdleConns:          100,
@@ -115,23 +222,41 @@ func NewRelay(cfg *Config) (*Relay, error) {
 		},
 	}
 
+	directTransport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
 	upstreamTLSConf := &tls.Config{
 		ServerName:         cfg.UpstreamURL.Hostname(),
 		InsecureSkipVerify: cfg.InsecureTLS, //nolint:gosec // user-controlled option for self-signed upstream certs
 		NextProtos:         []string{"http/1.1"},
 	}
 
-	return &Relay{
-		cfg:             cfg,
-		transport:       transport,
-		dialer:          dialer,
-		upstreamTLSConf: upstreamTLSConf,
-	}, nil
+	r := &Relay{
+		cfg:               cfg,
+		upstreamTransport: upstreamTransport,
+		directTransport:   directTransport,
+		dialer:            dialer,
+		upstreamTLSConf:   upstreamTLSConf,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r, nil
 }
 
-// Close closes idle upstream connections.
+// Close closes idle upstream and direct connections.
 func (r *Relay) Close() {
-	r.transport.CloseIdleConnections()
+	r.upstreamTransport.CloseIdleConnections()
+	r.directTransport.CloseIdleConnections()
 }
 
 // ServeHTTP handles incoming proxy requests (both CONNECT tunnels and plain HTTP requests).
@@ -143,22 +268,48 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.handleHTTP(w, req)
 }
 
+func (r *Relay) shouldUseUpstream(host string) (bool, error) {
+	if r.matcher == nil {
+		return true, nil
+	}
+	return r.matcher.ShouldProxy(host)
+}
+
 func (r *Relay) handleHTTP(w http.ResponseWriter, req *http.Request) {
 	if !req.URL.IsAbs() {
 		http.Error(w, "proxy requires an absolute URL or CONNECT request", http.StatusBadRequest)
 		return
 	}
 
-	log.Printf("proxy HTTP %s %s from %s", req.Method, req.URL.Redacted(), req.RemoteAddr)
+	targetHost := req.URL.Hostname()
+	if targetHost == "" {
+		targetHost = req.Host
+	}
+
+	useUpstream, err := r.shouldUseUpstream(targetHost)
+	if err != nil {
+		log.Printf("proxy HTTP routing error for %s: %v", req.URL.Redacted(), err)
+		http.Error(w, fmt.Sprintf("proxy routing error: %v", err), http.StatusBadGateway)
+		return
+	}
+
+	route := "direct"
+	tr := r.directTransport
+	if useUpstream {
+		route = "upstream"
+		tr = r.upstreamTransport
+	}
+
+	log.Printf("proxy HTTP %s %s (%s) from %s", req.Method, req.URL.Redacted(), route, req.RemoteAddr)
 
 	outReq := req.Clone(req.Context())
 	outReq.RequestURI = ""
 	stripHopByHopHeaders(outReq.Header)
 
-	resp, err := r.transport.RoundTrip(outReq)
+	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
-		log.Printf("proxy HTTP error for %s: %v", req.URL.Redacted(), err)
-		http.Error(w, fmt.Sprintf("upstream proxy error: %v", err), http.StatusBadGateway)
+		log.Printf("proxy HTTP error (%s) for %s: %v", route, req.URL.Redacted(), err)
+		http.Error(w, fmt.Sprintf("%s proxy error: %v", route, err), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -182,25 +333,42 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	log.Printf("proxy CONNECT %s from %s", target, req.RemoteAddr)
-
-	upstreamConn, upstreamBuf, err := r.openUpstreamTunnel(req, target)
+	useUpstream, err := r.shouldUseUpstream(target)
 	if err != nil {
-		log.Printf("proxy CONNECT error for %s: %v", target, err)
-		http.Error(w, fmt.Sprintf("upstream proxy tunnel failed: %v", err), http.StatusBadGateway)
+		log.Printf("proxy CONNECT routing error for %s: %v", target, err)
+		http.Error(w, fmt.Sprintf("proxy routing error: %v", err), http.StatusBadGateway)
+		return
+	}
+
+	route := "direct"
+	if useUpstream {
+		route = "upstream"
+	}
+	log.Printf("proxy CONNECT %s (%s) from %s", target, route, req.RemoteAddr)
+
+	var remoteConn net.Conn
+	var remoteBuf *bufio.Reader
+	if useUpstream {
+		remoteConn, remoteBuf, err = r.openUpstreamTunnel(req, target)
+	} else {
+		remoteConn, err = r.openDirectTunnel(req, target)
+	}
+	if err != nil {
+		log.Printf("proxy CONNECT error (%s) for %s: %v", route, target, err)
+		http.Error(w, fmt.Sprintf("%s proxy tunnel failed: %v", route, err), http.StatusBadGateway)
 		return
 	}
 
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
-		_ = upstreamConn.Close()
+		_ = remoteConn.Close()
 		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
 		return
 	}
 
 	clientConn, clientRW, err := hijacker.Hijack()
 	if err != nil {
-		_ = upstreamConn.Close()
+		_ = remoteConn.Close()
 		http.Error(w, fmt.Sprintf("hijack failed: %v", err), http.StatusInternalServerError)
 		return
 	}
@@ -210,7 +378,7 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		_ = clientConn.Close()
-		_ = upstreamConn.Close()
+		_ = remoteConn.Close()
 		return
 	}
 
@@ -219,12 +387,20 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 		clientReader = io.MultiReader(clientRW.Reader, clientConn)
 	}
 
-	var upstreamReader io.Reader = upstreamConn
-	if upstreamBuf != nil && upstreamBuf.Buffered() > 0 {
-		upstreamReader = io.MultiReader(upstreamBuf, upstreamConn)
+	var remoteReader io.Reader = remoteConn
+	if remoteBuf != nil && remoteBuf.Buffered() > 0 {
+		remoteReader = io.MultiReader(remoteBuf, remoteConn)
 	}
 
-	relayBidirectional(clientConn, clientReader, upstreamConn, upstreamReader)
+	relayBidirectional(clientConn, clientReader, remoteConn, remoteReader)
+}
+
+func (r *Relay) openDirectTunnel(req *http.Request, target string) (net.Conn, error) {
+	conn, err := r.dialer.DialContext(req.Context(), "tcp", target)
+	if err != nil {
+		return nil, fmt.Errorf("dial %s: %w", target, err)
+	}
+	return conn, nil
 }
 
 func (r *Relay) openUpstreamTunnel(req *http.Request, target string) (net.Conn, *bufio.Reader, error) {

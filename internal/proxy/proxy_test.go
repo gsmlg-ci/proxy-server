@@ -256,3 +256,162 @@ func TestRelay_NonProxyDirectRequestRejected(t *testing.T) {
 		t.Fatalf("status = %d, want 400", rec.Code)
 	}
 }
+
+func TestDomainMatcher(t *testing.T) {
+	m := NewDomainMatcher(
+		[]string{"internal.example.com", "direct.ai"},
+		[]string{"custom.org", "ai"},
+		[]string{"example.com", "google.com"},
+	)
+
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"example.com:443", true},
+		{"WWW.EXAMPLE.COM.", true},
+		{"sub.google.com:8443", true},
+		{"custom.org", true},
+		{"app.ai:443", true},
+		{"direct.ai:443", false},          // excluded by noproxy before TLD "ai"
+		{"sub.direct.ai", false},          // subdomain of noproxy
+		{"internal.example.com:80", false}, // excluded by noproxy before example.com
+		{"a.internal.example.com", false},
+		{"baidu.com:443", false},
+		{"127.0.0.1:8080", false},
+		{"[::1]:443", false},
+	}
+
+	for _, tc := range cases {
+		if got := m.Match(tc.host); got != tc.want {
+			t.Errorf("Match(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}
+
+type matcherFunc func(string) (bool, error)
+
+func (f matcherFunc) ShouldProxy(host string) (bool, error) {
+	return f(host)
+}
+
+func TestRelay_PACSplitRouting(t *testing.T) {
+	upstreamHit := 0
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:secret"))
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Proxy-Authorization") != wantAuth {
+			http.Error(w, "unauthorized", http.StatusProxyAuthRequired)
+			return
+		}
+		upstreamHit++
+		if r.Method == http.MethodConnect {
+			targetConn, err := net.Dial("tcp", r.Host)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			hj := w.(http.Hijacker)
+			clientConn, clientRW, err := hj.Hijack()
+			if err != nil {
+				targetConn.Close()
+				return
+			}
+			_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			var cr io.Reader = clientConn
+			if clientRW != nil && clientRW.Reader.Buffered() > 0 {
+				cr = io.MultiReader(clientRW.Reader, clientConn)
+			}
+			relayBidirectional(clientConn, cr, targetConn, targetConn)
+			return
+		}
+		w.Header().Set("X-Route", "upstream")
+		_, _ = io.WriteString(w, "via-upstream")
+	}))
+	defer upstream.Close()
+
+	u, _ := url.Parse(upstream.URL)
+	u.User = url.UserPassword("alice", "secret")
+	cfg, err := ParseUpstream(u.String(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Only "proxied.internal" and "localhost" go to upstream; everything else goes direct.
+	dm := NewDomainMatcher(nil, []string{"proxied.internal", "localhost"}, nil)
+	relay, err := NewRelay(cfg, WithMatcher(matcherFunc(func(host string) (bool, error) {
+		return dm.Match(host), nil
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+
+	localProxy := httptest.NewServer(relay)
+	defer localProxy.Close()
+	localProxyURL, _ := url.Parse(localProxy.URL)
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(localProxyURL),
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+			},
+		},
+	}
+
+	// 1. Plain HTTP to unmatched local origin -> direct (must NOT hit upstream).
+	directHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "via-direct")
+	}))
+	defer directHTTP.Close()
+
+	resp, err := client.Get(directHTTP.URL)
+	if err != nil {
+		t.Fatalf("direct HTTP failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "via-direct" || upstreamHit != 0 {
+		t.Fatalf("expected direct HTTP route, body=%q upstreamHit=%d", string(body), upstreamHit)
+	}
+
+	// 2. Plain HTTP to matched domain -> upstream.
+	resp2, err := client.Get("http://proxied.internal/test")
+	if err != nil {
+		t.Fatalf("upstream HTTP failed: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if string(body2) != "via-upstream" || upstreamHit != 1 {
+		t.Fatalf("expected upstream HTTP route, body=%q upstreamHit=%d", string(body2), upstreamHit)
+	}
+
+	// 3. HTTPS CONNECT to 127.0.0.1 (not in PAC) -> direct (must NOT hit upstream).
+	directTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "tls-direct")
+	}))
+	defer directTLS.Close()
+
+	resp3, err := client.Get(directTLS.URL)
+	if err != nil {
+		t.Fatalf("direct HTTPS CONNECT failed: %v", err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	if string(body3) != "tls-direct" || upstreamHit != 1 {
+		t.Fatalf("expected direct CONNECT route, body=%q upstreamHit=%d", string(body3), upstreamHit)
+	}
+
+	// 4. HTTPS CONNECT to localhost (in PAC) -> upstream.
+	localhostURL := strings.Replace(directTLS.URL, "127.0.0.1", "localhost", 1)
+	resp4, err := client.Get(localhostURL)
+	if err != nil {
+		t.Fatalf("upstream HTTPS CONNECT failed: %v", err)
+	}
+	body4, _ := io.ReadAll(resp4.Body)
+	resp4.Body.Close()
+	if string(body4) != "tls-direct" || upstreamHit != 2 {
+		t.Fatalf("expected upstream CONNECT route, body=%q upstreamHit=%d", string(body4), upstreamHit)
+	}
+}

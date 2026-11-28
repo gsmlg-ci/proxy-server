@@ -56,6 +56,7 @@ upstream = "https://upstream.example.com:443"
 username = "alice"
 password = "p@ss:word/123"
 insecure = true
+pac_routing = false
 `
 	cfg, err := Parse([]byte(raw))
 	if err != nil {
@@ -73,6 +74,9 @@ insecure = true
 	}
 	if cfg.Proxy.Insecure == nil || !*cfg.Proxy.Insecure {
 		t.Fatalf("expected Proxy.Insecure = true, got %v", cfg.Proxy.Insecure)
+	}
+	if cfg.Proxy.PACRouting == nil || *cfg.Proxy.PACRouting {
+		t.Fatalf("expected Proxy.PACRouting = false, got %v", cfg.Proxy.PACRouting)
 	}
 
 	upstream, err := cfg.Proxy.EffectiveUpstream()

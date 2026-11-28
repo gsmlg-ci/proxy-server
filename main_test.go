@@ -200,6 +200,7 @@ upstream = "https://upstream.example.com:443"
 username = "alice"
 password = "secret"
 insecure = true
+pac_routing = false
 `
 	if err := os.WriteFile(defaultCfg, []byte(tomlContent), 0o600); err != nil {
 		t.Fatal(err)
@@ -217,7 +218,7 @@ insecure = true
 	if opts.Host != ":18080" || opts.ProxyListen != ":13128" || opts.ProxyServer != "PROXY 10.0.0.1:3128" {
 		t.Fatalf("unexpected opts from config: %+v", opts)
 	}
-	if opts.UpstreamProxy != "https://alice:secret@upstream.example.com:443" || !opts.UpstreamInsecure {
+	if opts.UpstreamProxy != "https://alice:secret@upstream.example.com:443" || !opts.UpstreamInsecure || opts.PACRouting {
 		t.Fatalf("unexpected upstream opts: %+v", opts)
 	}
 
@@ -228,21 +229,24 @@ insecure = true
 			return "https://envuser:envpass@env.example.com:443", true
 		case "UPSTREAM_INSECURE":
 			return "false", true
+		case "PROXY_PAC_ROUTING":
+			return "true", true
 		default:
 			return "", false
 		}
 	}
 	cli := defaultRuntimeOptions()
 	cli.ProxyListen = ":9999"
-	opts, _, err = resolveOptions(cli, map[string]bool{"l": true}, defaultCfg, env)
+	cli.PACRouting = false
+	opts, _, err = resolveOptions(cli, map[string]bool{"l": true, "r": true}, defaultCfg, env)
 	if err != nil {
 		t.Fatalf("resolveOptions failed: %v", err)
 	}
 	if opts.UpstreamProxy != "https://envuser:envpass@env.example.com:443" || opts.UpstreamInsecure {
 		t.Fatalf("env override failed: %+v", opts)
 	}
-	if opts.ProxyListen != ":9999" {
-		t.Fatalf("CLI override failed: ProxyListen = %q", opts.ProxyListen)
+	if opts.ProxyListen != ":9999" || opts.PACRouting {
+		t.Fatalf("CLI override failed: %+v", opts)
 	}
 }
 
@@ -264,5 +268,46 @@ func TestResolveOptions_MissingDefaultVsExplicit(t *testing.T) {
 	cli.ConfigPath = missing
 	if _, _, err := resolveOptions(cli, map[string]bool{"config": true}, "", noEnv); err == nil {
 		t.Fatal("expected error for missing explicit --config")
+	}
+}
+
+func TestPACService_ShouldProxy(t *testing.T) {
+	dir := t.TempDir()
+	domainsFile := filepath.Join(dir, "domains.txt")
+	noproxyFile := filepath.Join(dir, "noproxy.txt")
+	if err := os.WriteFile(domainsFile, []byte("custom.example.org\n.dev\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(noproxyFile, []byte("direct.dev\ninternal.google.com\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &pacService{
+		proxy:   "PROXY 127.0.0.1:3128",
+		gfwlist: defaultGFWListPath,
+		domains: domainsFile,
+		noproxy: noproxyFile,
+	}
+
+	checks := []struct {
+		host string
+		want bool
+	}{
+		{"custom.example.org:443", true},
+		{"app.dev", true},
+		{"direct.dev:443", false},
+		{"google.com:443", true},
+		{"internal.google.com", false},
+		{"qq.com:443", false},
+	}
+
+	for _, tc := range checks {
+		got, err := svc.ShouldProxy(tc.host)
+		if err != nil {
+			t.Fatalf("ShouldProxy(%q) error: %v", tc.host, err)
+		}
+		if got != tc.want {
+			t.Errorf("ShouldProxy(%q) = %v, want %v", tc.host, got, tc.want)
+		}
 	}
 }

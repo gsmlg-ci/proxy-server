@@ -36,11 +36,12 @@ type PACConfig struct {
 
 // ProxyConfig configures the local proxy relay and upstream HTTPS/HTTP proxy.
 type ProxyConfig struct {
-	Listen   string `toml:"listen"`
-	Upstream string `toml:"upstream"`
-	Username string `toml:"username"`
-	Password string `toml:"password"`
-	Insecure *bool  `toml:"insecure"`
+	Listen     string `toml:"listen"`
+	Upstream   string `toml:"upstream"`
+	Username   string `toml:"username"`
+	Password   string `toml:"password"`
+	Insecure   *bool  `toml:"insecure"`
+	PACRouting *bool  `toml:"pac_routing"`
 }
 
 // DefaultPath returns the default XDG config path:

@@ -6,7 +6,7 @@ download:
 update-gfwlist: download
 
 build:
-	@CGO_ENABLED=0 go build -o pac-server .
+	@CGO_ENABLED=0 go build -o proxy-server .
 
 install:
 	@mkdir -p $(HOME)/.local/bin

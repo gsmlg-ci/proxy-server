@@ -2,17 +2,30 @@ name: release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional release tag (e.g. v0.2.0). Defaults to v0.1.<run_number>.'
+        required: false
+        default: ''
 
 permissions:
   contents: write
   packages: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   binaries:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -22,45 +35,60 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Resolve release version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            VERSION="v0.1.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run tests
+        run: go test -race ./...
+
       - name: Build release binaries
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME}"
+          VERSION="${{ steps.meta.outputs.version }}"
           mkdir -p dist
 
-          for GOOS in linux darwin windows freebsd; do
-            for GOARCH in amd64 arm64; do
-              EXT=""
-              if [ "$GOOS" = "windows" ]; then
-                EXT=".exe"
-              fi
+          TARGETS=(
+            "darwin/amd64"
+            "darwin/arm64"
+            "linux/amd64"
+            "linux/arm64"
+            "freebsd/amd64"
+          )
 
-              DIR="pac-server_${VERSION}_${GOOS}_${GOARCH}"
-              BIN="pac-server${EXT}"
+          for target in "${TARGETS[@]}"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            DIR="proxy-server_${VERSION}_${GOOS}_${GOARCH}"
 
-              mkdir -p "dist/${DIR}"
-              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "-s -w" -o "dist/${DIR}/${BIN}" .
-
-              cp LICENSE README.md "dist/${DIR}/"
-
-              if [ "$GOOS" = "windows" ]; then
-                (cd dist && zip -r "${DIR}.zip" "${DIR}")
-              else
-                tar -C dist -czf "dist/${DIR}.tar.gz" "${DIR}"
-              fi
-
-              rm -rf "dist/${DIR}"
-            done
+            mkdir -p "dist/${DIR}"
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags "-s -w" -o "dist/${DIR}/proxy-server" .
+            cp LICENSE README.md config.toml.example "dist/${DIR}/"
+            tar -C dist -czf "dist/${DIR}.tar.gz" "${DIR}"
+            rm -rf "dist/${DIR}"
           done
 
-          (cd dist && sha256sum pac-server_${VERSION}_* > checksums.txt)
+          (cd dist && sha256sum proxy-server_${VERSION}_*.tar.gz > checksums.txt)
 
       - name: Create GitHub release and upload binaries
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.meta.outputs.version }}
+          name: ${{ steps.meta.outputs.version }}
+          generate_release_notes: true
           files: |
             dist/*.tar.gz
-            dist/*.zip
             dist/checksums.txt
 
   docker:
@@ -97,7 +125,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            docker.io/gsmlg/pac-server:${{ github.ref_name }}
-            docker.io/gsmlg/pac-server:latest
-            ghcr.io/gsmlg-dev/pac-server:${{ github.ref_name }}
-            ghcr.io/gsmlg-dev/pac-server:latest
+            docker.io/gsmlg/proxy-server:${{ needs.binaries.outputs.version }}
+            docker.io/gsmlg/proxy-server:latest
+            ghcr.io/gsmlg-dev/proxy-server:${{ needs.binaries.outputs.version }}
+            ghcr.io/gsmlg-dev/proxy-server:latest

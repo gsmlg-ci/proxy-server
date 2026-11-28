@@ -1,45 +1,45 @@
-# pac-server
+# proxy-server
 
-[![Build](https://github.com/gsmlg-ci/proxy-server/actions/workflows/build.yml/badge.svg)](https://github.com/gsmlg-ci/proxy-server/actions/workflows/build.yml)
+[![Build](https://github.com/gsmlg-ci/proxy-server/actions/workflows/release.yml/badge.svg)](https://github.com/gsmlg-ci/proxy-server/actions/workflows/release.yml)
 
-A simple PAC (Proxy Auto-Configuration) server written in Go. It embeds `gfwlist.txt` into the binary and generates PAC content at runtime, with optional overrides from external files.
+A PAC (Proxy Auto-Configuration) server and passwordless HTTP/HTTPS proxy relay written in Go. It embeds `gfwlist.txt` into the binary, generates PAC rules at runtime with optional external overrides, and routes PAC-matched traffic to an authenticated upstream HTTPS/HTTP proxy while sending other traffic direct.
 
 Docker image published to:
-- `docker.io/gsmlg/pac-server`
-- `ghcr.io/gsmlg-dev/pac-server`
+- `docker.io/gsmlg/proxy-server`
+- `ghcr.io/gsmlg-dev/proxy-server`
 
 ## Usage
 
 ```bash
 # From Docker Hub
-docker pull gsmlg/pac-server:latest
+docker pull gsmlg/proxy-server:latest
 
 # From GitHub Container Registry
-docker pull ghcr.io/gsmlg-dev/pac-server:latest
+docker pull ghcr.io/gsmlg-dev/proxy-server:latest
 
 # Run with default settings (listens on :1080, proxy PROXY 127.0.0.1:3128)
-docker run -d -p 1080:1080 gsmlg/pac-server:latest
+docker run -d -p 1080:1080 gsmlg/proxy-server:latest
 
 # Run with custom proxy
-docker run -d -p 1080:1080 gsmlg/pac-server:latest -s "SOCKS5 127.0.0.1:1080" -h ":1080"
+docker run -d -p 1080:1080 gsmlg/proxy-server:latest -s "SOCKS5 127.0.0.1:1080" -h ":1080"
 
 # Run with custom domain lists
 docker run -d -p 1080:1080 \
   -v $(pwd)/domains.txt:/data/domains.txt:ro \
   -v $(pwd)/noproxy.txt:/data/noproxy.txt:ro \
-  gsmlg/pac-server:latest -d /data/domains.txt -n /data/noproxy.txt
+  gsmlg/proxy-server:latest -d /data/domains.txt -n /data/noproxy.txt
 
 # Run as both PAC server (:1080) and passwordless HTTP/HTTPS proxy relay (:3128)
-# forwarding all proxy traffic to an authenticated upstream HTTPS proxy
+# PAC-matched domains are forwarded to the authenticated upstream HTTPS proxy; all others go direct
 docker run -d -p 1080:1080 -p 3128:3128 \
   -e UPSTREAM_PROXY="https://username:password@upstream.example.com:443" \
-  gsmlg/pac-server:latest -h ":1080" -l ":3128" -s "PROXY 127.0.0.1:3128"
+  gsmlg/proxy-server:latest -h ":1080" -l ":3128" -s "PROXY 127.0.0.1:3128"
 
 # Run with TOML config file
-pac-server --config /path/to/config.toml
+proxy-server --config /path/to/config.toml
 
 # Or place the config at $XDG_CONFIG_HOME/pac-server/config.toml (default: ~/.config/pac-server/config.toml)
-pac-server
+proxy-server
 ```
 
 ### TOML Configuration
@@ -60,9 +60,10 @@ upstream = "https://upstream.example.com:443"
 username = "your-username"
 password = "your-password"
 insecure = false
+pac_routing = true
 ```
 
-Precedence order (lowest to highest): built-in defaults < TOML config < environment variables (`UPSTREAM_PROXY`, `UPSTREAM_INSECURE`) < explicit CLI flags.
+Precedence order (lowest to highest): built-in defaults < TOML config < environment variables (`UPSTREAM_PROXY`, `UPSTREAM_INSECURE`, `PROXY_PAC_ROUTING`) < explicit CLI flags.
 
 ### CLI Flags
 
@@ -73,6 +74,7 @@ Precedence order (lowest to highest): built-in defaults < TOML config < environm
 | `-l` | `:3128` | Local HTTP/HTTPS proxy listen address (started when upstream is configured) |
 | `-u` | `$UPSTREAM_PROXY` | Upstream HTTPS/HTTP proxy URL (e.g. `https://user:pass@host:443`) |
 | `-k` | `$UPSTREAM_INSECURE` | Skip TLS certificate verification for upstream HTTPS proxy (`false` by default) |
+| `-r` | `true` (`$PROXY_PAC_ROUTING`) | Route only PAC-matched domains via upstream; send unmatched/`noproxy` traffic direct |
 | `-s` | `PROXY 127.0.0.1:3128` | Proxy server address |
 | `-g` | `gfwlist.txt` | Path to gfwlist source file (base64 or plain text). Falls back to embedded list when default file is missing |
 | `-d` | `domains.txt` | Path to extra proxy domains file (one domain per line). Skipped if file does not exist |
@@ -121,7 +123,7 @@ make download && make build
 make install
 
 # Build Docker image
-docker build -t gsmlg/pac-server .
+docker build -t gsmlg/proxy-server .
 ```
 
 > **Note:** `gfwlist.pac` is generated from upstream gfwlist — do not hand-edit it.
@@ -235,12 +237,13 @@ launchctl bootout gui/$(id -u)/com.gsmlg.proxy-server
 
 ## Release Artifacts
 
-Tagging `v*` (for example `v1.2.3`) triggers release automation that:
+Pushing to `main` (auto-versioned as `v0.1.<run_number>`) or pushing a `v*` tag (for example `v1.2.3`) triggers the release workflow that:
 - builds and uploads binaries for:
-  - linux amd64/arm64
-  - macOS amd64/arm64
-  - windows amd64/arm64
-  - freebsd amd64/arm64
+  - macOS Intel (`darwin/amd64`)
+  - macOS Apple Silicon (`darwin/arm64`)
+  - Linux x86_64 (`linux/amd64`)
+  - Linux ARM64 (`linux/arm64`)
+  - FreeBSD x86_64 (`freebsd/amd64`)
 - publishes multi-arch Docker images (`linux/amd64`, `linux/arm64`) to:
-  - `docker.io/gsmlg/pac-server:<tag>` and `:latest`
-  - `ghcr.io/gsmlg-dev/pac-server:<tag>` and `:latest`
+  - `docker.io/gsmlg/proxy-server:<tag>` and `:latest`
+  - `ghcr.io/gsmlg-dev/proxy-server:<tag>` and `:latest`
