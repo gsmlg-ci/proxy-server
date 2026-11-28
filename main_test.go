@@ -181,3 +181,88 @@ func TestLoadDomainsFile_NotExist(t *testing.T) {
 		t.Fatalf("expected nil domains for non-existent file, got %v", domains)
 	}
 }
+
+func TestResolveOptions_ConfigPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	defaultCfg := filepath.Join(dir, "pac-server", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(defaultCfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tomlContent := `
+[pac]
+listen = ":18080"
+proxy = "PROXY 10.0.0.1:3128"
+domains = "/tmp/custom-domains.txt"
+
+[proxy]
+listen = ":13128"
+upstream = "https://upstream.example.com:443"
+username = "alice"
+password = "secret"
+insecure = true
+`
+	if err := os.WriteFile(defaultCfg, []byte(tomlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Auto-loads default XDG config when --config is not passed.
+	noEnv := func(string) (string, bool) { return "", false }
+	opts, loaded, err := resolveOptions(defaultRuntimeOptions(), map[string]bool{}, defaultCfg, noEnv)
+	if err != nil {
+		t.Fatalf("resolveOptions failed: %v", err)
+	}
+	if loaded != defaultCfg {
+		t.Fatalf("loaded = %q, want %q", loaded, defaultCfg)
+	}
+	if opts.Host != ":18080" || opts.ProxyListen != ":13128" || opts.ProxyServer != "PROXY 10.0.0.1:3128" {
+		t.Fatalf("unexpected opts from config: %+v", opts)
+	}
+	if opts.UpstreamProxy != "https://alice:secret@upstream.example.com:443" || !opts.UpstreamInsecure {
+		t.Fatalf("unexpected upstream opts: %+v", opts)
+	}
+
+	// 2. Env overrides config file, and explicit CLI flags override both.
+	env := func(k string) (string, bool) {
+		switch k {
+		case "UPSTREAM_PROXY":
+			return "https://envuser:envpass@env.example.com:443", true
+		case "UPSTREAM_INSECURE":
+			return "false", true
+		default:
+			return "", false
+		}
+	}
+	cli := defaultRuntimeOptions()
+	cli.ProxyListen = ":9999"
+	opts, _, err = resolveOptions(cli, map[string]bool{"l": true}, defaultCfg, env)
+	if err != nil {
+		t.Fatalf("resolveOptions failed: %v", err)
+	}
+	if opts.UpstreamProxy != "https://envuser:envpass@env.example.com:443" || opts.UpstreamInsecure {
+		t.Fatalf("env override failed: %+v", opts)
+	}
+	if opts.ProxyListen != ":9999" {
+		t.Fatalf("CLI override failed: ProxyListen = %q", opts.ProxyListen)
+	}
+}
+
+func TestResolveOptions_MissingDefaultVsExplicit(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.toml")
+	noEnv := func(string) (string, bool) { return "", false }
+
+	// Missing default config should be skipped silently.
+	opts, loaded, err := resolveOptions(defaultRuntimeOptions(), map[string]bool{}, missing, noEnv)
+	if err != nil {
+		t.Fatalf("expected missing default config to be skipped, got %v", err)
+	}
+	if loaded != "" || opts.Host != ":1080" {
+		t.Fatalf("unexpected result: loaded=%q opts=%+v", loaded, opts)
+	}
+
+	// Explicit --config to a missing file must return an error.
+	cli := defaultRuntimeOptions()
+	cli.ConfigPath = missing
+	if _, _, err := resolveOptions(cli, map[string]bool{"config": true}, "", noEnv); err == nil {
+		t.Fatal("expected error for missing explicit --config")
+	}
+}

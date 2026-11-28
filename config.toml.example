@@ -1,0 +1,14 @@
+[pac]
+listen = ":1080"
+proxy = "PROXY 127.0.0.1:3128"
+gfwlist = "gfwlist.txt"
+domains = "domains.txt"
+noproxy = "noproxy.txt"
+
+[proxy]
+listen = ":3128"
+upstream = "https://upstream.example.com:443"
+# Credentials can also be embedded directly in upstream: https://user:pass@upstream.example.com:443
+username = "your-username"
+password = "your-password"
+insecure = false

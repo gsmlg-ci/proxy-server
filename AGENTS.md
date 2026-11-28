@@ -1,6 +1,10 @@
 Runtime flags:
 
-  - `-h`: listen address (default `:1080`)
+  - `--config`: path to TOML config file (default: `$XDG_CONFIG_HOME/pac-server/config.toml` or `~/.config/pac-server/config.toml` if present); priority: defaults < TOML < env vars < CLI flags
+  - `-h`: PAC server listen address (default `:1080`)
+  - `-l`: local HTTP/HTTPS proxy listen address (default `:3128`, active when `-u` / `UPSTREAM_PROXY` / config `proxy.upstream` is set)
+  - `-u`: upstream HTTPS/HTTP proxy URL, e.g. `https://user:pass@host:443` (also via `UPSTREAM_PROXY` env var)
+  - `-k`: skip TLS certificate verification for upstream HTTPS proxy (also via `UPSTREAM_INSECURE` env var)
   - `-s`: proxy string inserted wherever `__PROXY__` appears in the PAC (default `PROXY 127.0.0.1:3128`)
   - `-g`: path to gfwlist.txt (base64 or plain text); if missing and default path is used, embedded gfwlist is used
   - `-d`: path to extra domains file (`domains.txt`), checked before gfwlist (higher priority); auto-reloads on file change, cache invalidates automatically

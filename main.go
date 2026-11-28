@@ -9,19 +9,27 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/gsmlg-ci/pac-server/internal/pacgen"
+	"github.com/gsmlg-ci/proxy-server/internal/config"
+	"github.com/gsmlg-ci/proxy-server/internal/pacgen"
+	"github.com/gsmlg-ci/proxy-server/internal/proxy"
 )
 
 var (
-	host        string
-	proxyServer string
-	printHosts  bool
-	gfwlistPath string
-	domainsPath string
-	noproxyPath string
+	configPath       string
+	host             string
+	proxyListen      string
+	upstreamProxy    string
+	upstreamInsecure bool
+	proxyServer      string
+	printHosts       bool
+	gfwlistPath      string
+	domainsPath      string
+	noproxyPath      string
 )
 
 const defaultGFWListPath = "gfwlist.txt"
@@ -31,8 +39,140 @@ const defaultNoproxyPath = "noproxy.txt"
 //go:embed gfwlist.txt
 var embeddedGFWList []byte
 
+type runtimeOptions struct {
+	ConfigPath       string
+	Host             string
+	ProxyListen      string
+	UpstreamProxy    string
+	UpstreamInsecure bool
+	ProxyServer      string
+	PrintHosts       bool
+	GFWListPath      string
+	DomainsPath      string
+	NoproxyPath      string
+}
+
+func defaultRuntimeOptions() runtimeOptions {
+	return runtimeOptions{
+		Host:        ":1080",
+		ProxyListen: ":3128",
+		ProxyServer: "PROXY 127.0.0.1:3128",
+		GFWListPath: defaultGFWListPath,
+		DomainsPath: defaultDomainsPath,
+		NoproxyPath: defaultNoproxyPath,
+	}
+}
+
+func resolveOptions(
+	cli runtimeOptions,
+	setFlags map[string]bool,
+	defaultCfgPath string,
+	lookupEnv func(string) (string, bool),
+) (runtimeOptions, string, error) {
+	opts := defaultRuntimeOptions()
+
+	var cfg *config.Config
+	var loadedPath string
+	if setFlags["config"] {
+		if strings.TrimSpace(cli.ConfigPath) != "" {
+			var err error
+			cfg, err = config.LoadFile(cli.ConfigPath)
+			if err != nil {
+				return opts, "", err
+			}
+			loadedPath = cli.ConfigPath
+		}
+	} else if defaultCfgPath != "" {
+		loaded, err := config.LoadFile(defaultCfgPath)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return opts, "", err
+			}
+		} else {
+			cfg = loaded
+			loadedPath = defaultCfgPath
+		}
+	}
+
+	if cfg != nil {
+		if cfg.PAC.Listen != "" {
+			opts.Host = cfg.PAC.Listen
+		}
+		if cfg.PAC.Proxy != "" {
+			opts.ProxyServer = cfg.PAC.Proxy
+		}
+		if cfg.PAC.GFWList != "" {
+			opts.GFWListPath = cfg.PAC.GFWList
+		}
+		if cfg.PAC.Domains != "" {
+			opts.DomainsPath = cfg.PAC.Domains
+		}
+		if cfg.PAC.Noproxy != "" {
+			opts.NoproxyPath = cfg.PAC.Noproxy
+		}
+		if cfg.Proxy.Listen != "" {
+			opts.ProxyListen = cfg.Proxy.Listen
+		}
+		upstream, err := cfg.Proxy.EffectiveUpstream()
+		if err != nil {
+			return opts, "", err
+		}
+		if upstream != "" {
+			opts.UpstreamProxy = upstream
+		}
+		if cfg.Proxy.Insecure != nil {
+			opts.UpstreamInsecure = *cfg.Proxy.Insecure
+		}
+	}
+
+	if v, ok := lookupEnv("UPSTREAM_PROXY"); ok && strings.TrimSpace(v) != "" {
+		opts.UpstreamProxy = strings.TrimSpace(v)
+	}
+	if v, ok := lookupEnv("UPSTREAM_INSECURE"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return opts, "", fmt.Errorf("invalid UPSTREAM_INSECURE %q: %w", v, err)
+		}
+		opts.UpstreamInsecure = b
+	}
+
+	if setFlags["h"] {
+		opts.Host = cli.Host
+	}
+	if setFlags["l"] {
+		opts.ProxyListen = cli.ProxyListen
+	}
+	if setFlags["u"] {
+		opts.UpstreamProxy = cli.UpstreamProxy
+	}
+	if setFlags["k"] {
+		opts.UpstreamInsecure = cli.UpstreamInsecure
+	}
+	if setFlags["s"] {
+		opts.ProxyServer = cli.ProxyServer
+	}
+	if setFlags["p"] {
+		opts.PrintHosts = cli.PrintHosts
+	}
+	if setFlags["g"] {
+		opts.GFWListPath = cli.GFWListPath
+	}
+	if setFlags["d"] {
+		opts.DomainsPath = cli.DomainsPath
+	}
+	if setFlags["n"] {
+		opts.NoproxyPath = cli.NoproxyPath
+	}
+
+	return opts, loadedPath, nil
+}
+
 func init() {
+	flag.StringVar(&configPath, "config", "", "Path to TOML config file (default: $XDG_CONFIG_HOME/pac-server/config.toml or ~/.config/pac-server/config.toml if present).")
 	flag.StringVar(&host, "h", ":1080", "Set pac server listen address, default is ':1080'.")
+	flag.StringVar(&proxyListen, "l", ":3128", "Set local proxy server listen address, default is ':3128' (active when upstream is set).")
+	flag.StringVar(&upstreamProxy, "u", "", "Set upstream HTTPS/HTTP proxy URL (e.g. 'https://user:pass@host:443'). Can also be set via UPSTREAM_PROXY.")
+	flag.BoolVar(&upstreamInsecure, "k", false, "Skip TLS certificate verification when connecting to upstream HTTPS proxy. Can also be set via UPSTREAM_INSECURE.")
 	flag.StringVar(&proxyServer, "s", "PROXY 127.0.0.1:3128", "Set proxy server address, default is 'PROXY 127.0.0.1:3128'.")
 	flag.BoolVar(&printHosts, "p", false, "Print parsed hosts and exit.")
 	flag.StringVar(&gfwlistPath, "g", defaultGFWListPath, "Path to gfwlist.txt (base64 or plain text). If missing and default path is used, embedded gfwlist is used.")
@@ -271,23 +411,45 @@ func (s *pacService) watchDomains(done <-chan struct{}) {
 func main() {
 	flag.Parse()
 
+	setFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
+	defaultCfgPath, _ := config.DefaultPath()
+	opts, loadedConfigPath, err := resolveOptions(runtimeOptions{
+		ConfigPath:       configPath,
+		Host:             host,
+		ProxyListen:      proxyListen,
+		UpstreamProxy:    upstreamProxy,
+		UpstreamInsecure: upstreamInsecure,
+		ProxyServer:      proxyServer,
+		PrintHosts:       printHosts,
+		GFWListPath:      gfwlistPath,
+		DomainsPath:      domainsPath,
+		NoproxyPath:      noproxyPath,
+	}, setFlags, defaultCfgPath, os.LookupEnv)
+	if err != nil {
+		log.Fatalf("configuration error: %v", err)
+	}
+
 	domainsExist := true
-	if _, err := os.Stat(domainsPath); err != nil && errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(opts.DomainsPath); err != nil && errors.Is(err, os.ErrNotExist) {
 		domainsExist = false
 	}
 	noproxyExist := true
-	if _, err := os.Stat(noproxyPath); err != nil && errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(opts.NoproxyPath); err != nil && errors.Is(err, os.ErrNotExist) {
 		noproxyExist = false
 	}
 
 	service := &pacService{
-		proxy:   proxyServer,
-		gfwlist: gfwlistPath,
-		domains: domainsPath,
-		noproxy: noproxyPath,
+		proxy:   opts.ProxyServer,
+		gfwlist: opts.GFWListPath,
+		domains: opts.DomainsPath,
+		noproxy: opts.NoproxyPath,
 	}
 
-	if printHosts {
+	if opts.PrintHosts {
 		if err := service.showHosts(); err != nil {
 			log.Fatal(err)
 		}
@@ -295,7 +457,7 @@ func main() {
 	}
 
 	s := &http.Server{
-		Addr:           host,
+		Addr:           opts.Host,
 		Handler:        http.HandlerFunc(service.handler),
 		ReadTimeout:    10 * time.Second,
 		WriteTimeout:   10 * time.Second,
@@ -307,21 +469,56 @@ func main() {
 
 	go service.watchDomains(done)
 
-	log.Printf("PAC server start at %s", host)
-	log.Printf("gfwlist source: %s", gfwlistPath)
-	if _, err := os.Stat(gfwlistPath); err != nil && errors.Is(err, os.ErrNotExist) && gfwlistPath == defaultGFWListPath {
+	if loadedConfigPath != "" {
+		log.Printf("loaded config: %s", loadedConfigPath)
+	}
+
+	var relayServer *http.Server
+	if strings.TrimSpace(opts.UpstreamProxy) != "" {
+		cfg, err := proxy.ParseUpstream(opts.UpstreamProxy, opts.UpstreamInsecure)
+		if err != nil {
+			log.Fatalf("invalid upstream proxy config: %v", err)
+		}
+		relay, err := proxy.NewRelay(cfg)
+		if err != nil {
+			log.Fatalf("failed to initialize proxy relay: %v", err)
+		}
+		defer relay.Close()
+
+		relayServer = &http.Server{
+			Addr:              opts.ProxyListen,
+			Handler:           relay,
+			ReadHeaderTimeout: 30 * time.Second,
+			MaxHeaderBytes:    1 << 20,
+		}
+		log.Printf("Proxy relay server start at %s -> upstream %s (insecure=%v)", opts.ProxyListen, cfg.RedactedUpstream(), cfg.InsecureTLS)
+	}
+
+	log.Printf("PAC server start at %s", opts.Host)
+	log.Printf("gfwlist source: %s", opts.GFWListPath)
+	if _, err := os.Stat(opts.GFWListPath); err != nil && errors.Is(err, os.ErrNotExist) && opts.GFWListPath == defaultGFWListPath {
 		log.Printf("gfwlist source file not found, using embedded gfwlist")
 	}
 	if domainsExist {
-		log.Printf("domains source: %s (auto-reload enabled)", domainsPath)
+		log.Printf("domains source: %s (auto-reload enabled)", opts.DomainsPath)
 	} else {
-		log.Printf("domains source: %s (file not found, skipped)", domainsPath)
+		log.Printf("domains source: %s (file not found, skipped)", opts.DomainsPath)
 	}
 	if noproxyExist {
-		log.Printf("noproxy source: %s (auto-reload enabled)", noproxyPath)
+		log.Printf("noproxy source: %s (auto-reload enabled)", opts.NoproxyPath)
 	} else {
-		log.Printf("noproxy source: %s (file not found, skipped)", noproxyPath)
+		log.Printf("noproxy source: %s (file not found, skipped)", opts.NoproxyPath)
 	}
 
-	log.Fatal(s.ListenAndServe())
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- fmt.Errorf("PAC server error: %w", s.ListenAndServe())
+	}()
+	if relayServer != nil {
+		go func() {
+			errCh <- fmt.Errorf("proxy relay server error: %w", relayServer.ListenAndServe())
+		}()
+	}
+
+	log.Fatal(<-errCh)
 }

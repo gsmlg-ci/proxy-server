@@ -9,7 +9,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/gsmlg-ci/pac-server/internal/pacgen"
+	"github.com/gsmlg-ci/proxy-server/internal/pacgen"
 )
 
 const defaultGFWListURL = "https://raw.githubusercontent.com/gfwlist/gfwlist/refs/heads/master/gfwlist.txt"
