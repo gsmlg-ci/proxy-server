@@ -2,6 +2,8 @@ package pacgen
 
 import (
 	"encoding/base64"
+	"net/netip"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -157,5 +159,85 @@ func TestGeneratePACWithNoProxy(t *testing.T) {
 	proxyIdx := strings.Index(pac, "return proxy;")
 	if directIdx > proxyIdx {
 		t.Fatal("noproxy DIRECT return should appear before proxy return")
+	}
+}
+
+func TestParseRules_IPAndCIDR(t *testing.T) {
+	raw := strings.Join([]string{
+		"# comment",
+		"10.0.0.0/8",
+		"192.168.0.0/16",
+		"172.16.5.4",
+		"fd00::/8",
+		"::1",
+		"example.com",
+		".dev",
+	}, "\n")
+
+	rs := ParseRules(raw)
+	if got := strings.Join(rs.Domains, ","); got != "dev,example.com" {
+		t.Fatalf("Domains = %q, want dev,example.com", got)
+	}
+
+	wantCIDRs := []string{
+		"10.0.0.0/8",
+		"172.16.5.4/32",
+		"192.168.0.0/16",
+		"::1/128",
+		"fd00::/8",
+	}
+	if len(rs.CIDRs) != len(wantCIDRs) {
+		t.Fatalf("len(CIDRs) = %d, want %d (%v)", len(rs.CIDRs), len(wantCIDRs), rs.CIDRs)
+	}
+	for i, w := range wantCIDRs {
+		if rs.CIDRs[i].String() != w {
+			t.Errorf("CIDRs[%d] = %s, want %s", i, rs.CIDRs[i], w)
+		}
+	}
+}
+
+func TestGeneratePACWithRules_CIDR(t *testing.T) {
+	noProxy := RuleSet{
+		Domains: []string{"internal.example.com"},
+		CIDRs: []netip.Prefix{
+			netip.MustParsePrefix("10.0.0.0/8"),
+			netip.MustParsePrefix("192.168.0.0/16"),
+			netip.MustParsePrefix("fd00::/8"),
+		},
+	}
+	custom := RuleSet{
+		Domains: []string{"custom.example.com"},
+		CIDRs: []netip.Prefix{
+			netip.MustParsePrefix("1.1.1.1/32"),
+			netip.MustParsePrefix("2001:4860:4860::/48"),
+		},
+	}
+	gfw := RuleSet{
+		Domains: []string{"example.com"},
+	}
+
+	pac := GeneratePACWithRules(noProxy, custom, gfw, "PROXY 127.0.0.1:3128")
+	for _, want := range []string{"noProxyCIDRv4", "noProxyCIDRv6", "customCIDRv4", "customCIDRv6", "parseIPv4", "parseIPv6"} {
+		if !strings.Contains(pac, want) {
+			t.Fatalf("generated PAC missing %q", want)
+		}
+	}
+
+	// Execute generated JS in node if available to verify runtime correctness.
+	if _, err := exec.LookPath("node"); err == nil {
+		script := pac + `
+const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+assert(FindProxyForURL("http://10.1.2.3/", "10.1.2.3") === "DIRECT", "10.0.0.0/8");
+assert(FindProxyForURL("http://192.168.50.1/", "192.168.50.1") === "DIRECT", "192.168.0.0/16");
+assert(FindProxyForURL("http://[fd12::1]/", "[fd12::1]") === "DIRECT", "fd00::/8");
+assert(FindProxyForURL("https://1.1.1.1/", "1.1.1.1") === "PROXY 127.0.0.1:3128", "1.1.1.1/32");
+assert(FindProxyForURL("https://[2001:4860:4860::8888]/", "[2001:4860:4860::8888]") === "PROXY 127.0.0.1:3128", "ipv6 custom");
+assert(FindProxyForURL("https://8.8.8.8/", "8.8.8.8") === "DIRECT", "unmatched IP");
+assert(FindProxyForURL("https://example.com/", "example.com") === "PROXY 127.0.0.1:3128", "gfw domain");
+`
+		out, err := exec.Command("node", "-e", script).CombinedOutput()
+		if err != nil {
+			t.Fatalf("PAC JS runtime check failed: %v\n%s", err, string(out))
+		}
 	}
 }
