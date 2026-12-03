@@ -197,6 +197,7 @@ domains = "/tmp/custom-domains.txt"
 [proxy]
 listen = ":13128"
 upstream = "https://upstream.example.com:443"
+protocol = "h2"
 username = "alice"
 password = "secret"
 insecure = true
@@ -218,7 +219,7 @@ pac_routing = false
 	if opts.Host != ":18080" || opts.ProxyListen != ":13128" || opts.ProxyServer != "PROXY 10.0.0.1:3128" {
 		t.Fatalf("unexpected opts from config: %+v", opts)
 	}
-	if opts.UpstreamProxy != "https://alice:secret@upstream.example.com:443" || !opts.UpstreamInsecure || opts.PACRouting {
+	if opts.UpstreamProxy != "https://alice:secret@upstream.example.com:443" || opts.UpstreamProtocol != "h2" || !opts.UpstreamInsecure || opts.PACRouting {
 		t.Fatalf("unexpected upstream opts: %+v", opts)
 	}
 
@@ -227,6 +228,8 @@ pac_routing = false
 		switch k {
 		case "UPSTREAM_PROXY":
 			return "https://envuser:envpass@env.example.com:443", true
+		case "UPSTREAM_PROTOCOL":
+			return "h3", true
 		case "UPSTREAM_INSECURE":
 			return "false", true
 		case "PROXY_PAC_ROUTING":
@@ -238,14 +241,15 @@ pac_routing = false
 	cli := defaultRuntimeOptions()
 	cli.ProxyListen = ":9999"
 	cli.PACRouting = false
-	opts, _, err = resolveOptions(cli, map[string]bool{"l": true, "r": true}, defaultCfg, env)
+	cli.UpstreamProtocol = "h1"
+	opts, _, err = resolveOptions(cli, map[string]bool{"l": true, "r": true, "proto": true}, defaultCfg, env)
 	if err != nil {
 		t.Fatalf("resolveOptions failed: %v", err)
 	}
 	if opts.UpstreamProxy != "https://envuser:envpass@env.example.com:443" || opts.UpstreamInsecure {
 		t.Fatalf("env override failed: %+v", opts)
 	}
-	if opts.ProxyListen != ":9999" || opts.PACRouting {
+	if opts.ProxyListen != ":9999" || opts.PACRouting || opts.UpstreamProtocol != "h1" {
 		t.Fatalf("CLI override failed: %+v", opts)
 	}
 }
@@ -275,10 +279,10 @@ func TestPACService_ShouldProxy(t *testing.T) {
 	dir := t.TempDir()
 	domainsFile := filepath.Join(dir, "domains.txt")
 	noproxyFile := filepath.Join(dir, "noproxy.txt")
-	if err := os.WriteFile(domainsFile, []byte("custom.example.org\n.dev\n"), 0o644); err != nil {
+	if err := os.WriteFile(domainsFile, []byte("custom.example.org\n.dev\n172.16.0.0/12\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(noproxyFile, []byte("direct.dev\ninternal.google.com\n"), 0o644); err != nil {
+	if err := os.WriteFile(noproxyFile, []byte("direct.dev\ninternal.google.com\n10.0.0.0/8\n192.168.0.0/16\nfd00::/8\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -299,6 +303,10 @@ func TestPACService_ShouldProxy(t *testing.T) {
 		{"google.com:443", true},
 		{"internal.google.com", false},
 		{"qq.com:443", false},
+		{"10.20.30.40:80", false},
+		{"192.168.1.100:443", false},
+		{"[fd00::1]:443", false},
+		{"172.16.8.9:443", true},
 	}
 
 	for _, tc := range checks {

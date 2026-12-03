@@ -24,6 +24,7 @@ var (
 	host             string
 	proxyListen      string
 	upstreamProxy    string
+	upstreamProtocol string
 	upstreamInsecure bool
 	pacRouting       bool
 	proxyServer      string
@@ -45,6 +46,7 @@ type runtimeOptions struct {
 	Host             string
 	ProxyListen      string
 	UpstreamProxy    string
+	UpstreamProtocol string
 	UpstreamInsecure bool
 	PACRouting       bool
 	ProxyServer      string
@@ -56,13 +58,14 @@ type runtimeOptions struct {
 
 func defaultRuntimeOptions() runtimeOptions {
 	return runtimeOptions{
-		Host:        ":1080",
-		ProxyListen: ":3128",
-		PACRouting:  true,
-		ProxyServer: "PROXY 127.0.0.1:3128",
-		GFWListPath: defaultGFWListPath,
-		DomainsPath: defaultDomainsPath,
-		NoproxyPath: defaultNoproxyPath,
+		Host:             ":1080",
+		ProxyListen:      ":3128",
+		UpstreamProtocol: "auto",
+		PACRouting:       true,
+		ProxyServer:      "PROXY 127.0.0.1:3128",
+		GFWListPath:      defaultGFWListPath,
+		DomainsPath:      defaultDomainsPath,
+		NoproxyPath:      defaultNoproxyPath,
 	}
 }
 
@@ -123,6 +126,9 @@ func resolveOptions(
 		if upstream != "" {
 			opts.UpstreamProxy = upstream
 		}
+		if cfg.Proxy.Protocol != "" {
+			opts.UpstreamProtocol = cfg.Proxy.Protocol
+		}
 		if cfg.Proxy.Insecure != nil {
 			opts.UpstreamInsecure = *cfg.Proxy.Insecure
 		}
@@ -133,6 +139,9 @@ func resolveOptions(
 
 	if v, ok := lookupEnv("UPSTREAM_PROXY"); ok && strings.TrimSpace(v) != "" {
 		opts.UpstreamProxy = strings.TrimSpace(v)
+	}
+	if v, ok := lookupEnv("UPSTREAM_PROTOCOL"); ok && strings.TrimSpace(v) != "" {
+		opts.UpstreamProtocol = strings.TrimSpace(v)
 	}
 	if v, ok := lookupEnv("UPSTREAM_INSECURE"); ok && strings.TrimSpace(v) != "" {
 		b, err := strconv.ParseBool(strings.TrimSpace(v))
@@ -157,6 +166,9 @@ func resolveOptions(
 	}
 	if setFlags["u"] {
 		opts.UpstreamProxy = cli.UpstreamProxy
+	}
+	if setFlags["proto"] {
+		opts.UpstreamProtocol = cli.UpstreamProtocol
 	}
 	if setFlags["k"] {
 		opts.UpstreamInsecure = cli.UpstreamInsecure
@@ -187,7 +199,8 @@ func init() {
 	flag.StringVar(&configPath, "config", "", "Path to TOML config file (default: $XDG_CONFIG_HOME/pac-server/config.toml or ~/.config/pac-server/config.toml if present).")
 	flag.StringVar(&host, "h", ":1080", "Set pac server listen address, default is ':1080'.")
 	flag.StringVar(&proxyListen, "l", ":3128", "Set local proxy server listen address, default is ':3128' (active when upstream is set).")
-	flag.StringVar(&upstreamProxy, "u", "", "Set upstream HTTPS/HTTP proxy URL (e.g. 'https://user:pass@host:443'). Can also be set via UPSTREAM_PROXY.")
+	flag.StringVar(&upstreamProxy, "u", "", "Set upstream HTTPS/HTTP/H2/H3 proxy URL (e.g. 'https://user:pass@host:443' or 'h3://user:pass@host:443'). Can also be set via UPSTREAM_PROXY.")
+	flag.StringVar(&upstreamProtocol, "proto", "auto", "Set upstream proxy protocol: auto, h1, h2, or h3. Can also be set via UPSTREAM_PROTOCOL.")
 	flag.BoolVar(&upstreamInsecure, "k", false, "Skip TLS certificate verification when connecting to upstream HTTPS proxy. Can also be set via UPSTREAM_INSECURE.")
 	flag.BoolVar(&pacRouting, "r", true, "Route only PAC-matched domains through upstream proxy and send all other traffic direct. Can also be set via PROXY_PAC_ROUTING.")
 	flag.StringVar(&proxyServer, "s", "PROXY 127.0.0.1:3128", "Set proxy server address, default is 'PROXY 127.0.0.1:3128'.")
@@ -226,11 +239,11 @@ func (s *pacService) ensureLoaded() (*cachedPAC, error) {
 	}
 	s.mu.RUnlock()
 
-	noproxyDomains, err := s.loadDomainsFile(s.noproxy)
+	noproxyRules, err := s.loadRulesFile(s.noproxy)
 	if err != nil {
 		return nil, err
 	}
-	customDomains, err := s.loadDomainsFile(s.domains)
+	customRules, err := s.loadRulesFile(s.domains)
 	if err != nil {
 		return nil, err
 	}
@@ -239,8 +252,16 @@ func (s *pacService) ensureLoaded() (*cachedPAC, error) {
 		return nil, err
 	}
 
-	pac := []byte(pacgen.GeneratePAC(noproxyDomains, customDomains, gfwDomains, s.proxy))
-	matcher := proxy.NewDomainMatcher(noproxyDomains, customDomains, gfwDomains)
+	gfwRules := pacgen.RuleSet{Domains: gfwDomains}
+	pac := []byte(pacgen.GeneratePACWithRules(noproxyRules, customRules, gfwRules, s.proxy))
+	matcher := proxy.NewRuleMatcher(
+		noproxyRules.Domains,
+		customRules.Domains,
+		gfwRules.Domains,
+		noproxyRules.CIDRs,
+		customRules.CIDRs,
+		gfwRules.CIDRs,
+	)
 
 	entry := &cachedPAC{
 		key:     key,
@@ -275,15 +296,23 @@ func (s *pacService) loadDomains() ([]string, error) {
 	return parseDomainsFromFile(s.gfwlist, true)
 }
 
-func (s *pacService) loadDomainsFile(path string) ([]string, error) {
+func (s *pacService) loadRulesFile(path string) (pacgen.RuleSet, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return pacgen.RuleSet{}, nil
 		}
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return pacgen.RuleSet{}, fmt.Errorf("read %s: %w", path, err)
 	}
-	return pacgen.ParseDomains(string(content)), nil
+	return pacgen.ParseRules(string(content)), nil
+}
+
+func (s *pacService) loadDomainsFile(path string) ([]string, error) {
+	rules, err := s.loadRulesFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return rules.Domains, nil
 }
 
 func (s *pacService) cacheKey() (string, error) {
@@ -344,23 +373,32 @@ func parseDomainsFromFile(path string, allowEmbeddedFallback bool) ([]string, er
 }
 
 func (s *pacService) showHosts() error {
-	if noproxyDomains, err := s.loadDomainsFile(s.noproxy); err != nil {
+	if noproxyRules, err := s.loadRulesFile(s.noproxy); err != nil {
 		return err
-	} else if len(noproxyDomains) > 0 {
-		sort.Strings(noproxyDomains)
+	} else if len(noproxyRules.Domains) > 0 || len(noproxyRules.CIDRs) > 0 {
+		sort.Strings(noproxyRules.Domains)
 		fmt.Println("# noproxy (DIRECT):")
-		for _, h := range noproxyDomains {
+		for _, c := range noproxyRules.CIDRs {
+			fmt.Println(c.String())
+		}
+		for _, h := range noproxyRules.Domains {
 			fmt.Println(h)
 		}
 		fmt.Println()
 	}
 
 	var domains []string
+	var customCIDRs []string
 
-	if customDomains, err := s.loadDomainsFile(s.domains); err != nil {
+	if customRules, err := s.loadRulesFile(s.domains); err != nil {
 		return err
-	} else if len(customDomains) > 0 {
-		domains = append(domains, customDomains...)
+	} else {
+		for _, c := range customRules.CIDRs {
+			customCIDRs = append(customCIDRs, c.String())
+		}
+		if len(customRules.Domains) > 0 {
+			domains = append(domains, customRules.Domains...)
+		}
 	}
 
 	if gfwDomains, err := s.loadDomains(); err != nil {
@@ -380,6 +418,9 @@ func (s *pacService) showHosts() error {
 
 	sort.Strings(unique)
 	fmt.Println("# proxy:")
+	for _, c := range customCIDRs {
+		fmt.Println(c)
+	}
 	for _, h := range unique {
 		fmt.Println(h)
 	}
@@ -459,6 +500,7 @@ func main() {
 		Host:             host,
 		ProxyListen:      proxyListen,
 		UpstreamProxy:    upstreamProxy,
+		UpstreamProtocol: upstreamProtocol,
 		UpstreamInsecure: upstreamInsecure,
 		PACRouting:       pacRouting,
 		ProxyServer:      proxyServer,
@@ -513,7 +555,7 @@ func main() {
 
 	var relayServer *http.Server
 	if strings.TrimSpace(opts.UpstreamProxy) != "" {
-		cfg, err := proxy.ParseUpstream(opts.UpstreamProxy, opts.UpstreamInsecure)
+		cfg, err := proxy.ParseUpstreamWithProtocol(opts.UpstreamProxy, opts.UpstreamProtocol, opts.UpstreamInsecure)
 		if err != nil {
 			log.Fatalf("invalid upstream proxy config: %v", err)
 		}
@@ -538,7 +580,7 @@ func main() {
 			ReadHeaderTimeout: 30 * time.Second,
 			MaxHeaderBytes:    1 << 20,
 		}
-		log.Printf("Proxy relay server start at %s -> upstream %s (mode=%s, insecure=%v)", opts.ProxyListen, cfg.RedactedUpstream(), routingMode, cfg.InsecureTLS)
+		log.Printf("Proxy relay server start at %s -> upstream %s (protocol=%s, mode=%s, insecure=%v)", opts.ProxyListen, cfg.RedactedUpstream(), cfg.Protocol, routingMode, cfg.InsecureTLS)
 	}
 
 	log.Printf("PAC server start at %s", opts.Host)

@@ -53,6 +53,7 @@ noproxy = "/etc/pac/noproxy.txt"
 [proxy]
 listen = ":3128"
 upstream = "https://upstream.example.com:443"
+protocol = "h3"
 username = "alice"
 password = "p@ss:word/123"
 insecure = true
@@ -69,8 +70,8 @@ pac_routing = false
 	if cfg.PAC.GFWList != "/etc/pac/gfwlist.txt" || cfg.PAC.Domains != "/etc/pac/domains.txt" || cfg.PAC.Noproxy != "/etc/pac/noproxy.txt" {
 		t.Fatalf("unexpected PAC file paths: %+v", cfg.PAC)
 	}
-	if cfg.Proxy.Listen != ":3128" {
-		t.Fatalf("Proxy.Listen = %q, want :3128", cfg.Proxy.Listen)
+	if cfg.Proxy.Listen != ":3128" || cfg.Proxy.Protocol != "h3" {
+		t.Fatalf("unexpected Proxy.Listen/Protocol: %+v", cfg.Proxy)
 	}
 	if cfg.Proxy.Insecure == nil || !*cfg.Proxy.Insecure {
 		t.Fatalf("expected Proxy.Insecure = true, got %v", cfg.Proxy.Insecure)

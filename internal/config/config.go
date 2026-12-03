@@ -38,6 +38,7 @@ type PACConfig struct {
 type ProxyConfig struct {
 	Listen     string `toml:"listen"`
 	Upstream   string `toml:"upstream"`
+	Protocol   string `toml:"protocol"`
 	Username   string `toml:"username"`
 	Password   string `toml:"password"`
 	Insecure   *bool  `toml:"insecure"`
