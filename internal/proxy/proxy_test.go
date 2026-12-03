@@ -2,15 +2,25 @@ package proxy
 
 import (
 	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go/http3"
 )
 
 func TestParseUpstream(t *testing.T) {
@@ -413,5 +423,356 @@ func TestRelay_PACSplitRouting(t *testing.T) {
 	resp4.Body.Close()
 	if string(body4) != "tls-direct" || upstreamHit != 2 {
 		t.Fatalf("expected upstream CONNECT route, body=%q upstreamHit=%d", string(body4), upstreamHit)
+	}
+}
+
+func TestRuleMatcher_IPAndCIDR(t *testing.T) {
+	m := NewRuleMatcher(
+		[]string{"internal.corp"},
+		[]string{"custom.org"},
+		[]string{"example.com"},
+		[]netip.Prefix{
+			netip.MustParsePrefix("10.0.0.0/8"),
+			netip.MustParsePrefix("192.168.0.0/16"),
+			netip.MustParsePrefix("fd00::/8"),
+		},
+		[]netip.Prefix{
+			netip.MustParsePrefix("172.16.0.0/12"),
+			netip.MustParsePrefix("2001:db8::/32"),
+		},
+		nil,
+	)
+
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"10.1.2.3:443", false},
+		{"192.168.10.20:80", false},
+		{"[fd12:3456::1]:443", false},
+		{"172.16.5.5:443", true},
+		{"172.31.255.1:80", true},
+		{"[2001:db8::1]:443", true},
+		{"8.8.8.8:443", false},
+		{"example.com:443", true},
+		{"internal.corp:80", false},
+	}
+
+	for _, tc := range cases {
+		if got := m.Match(tc.host); got != tc.want {
+			t.Errorf("Match(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}
+
+func TestParseUpstreamWithProtocol(t *testing.T) {
+	cases := []struct {
+		url      string
+		proto    string
+		want     Protocol
+		wantAddr string
+		wantErr  bool
+	}{
+		{"https://user:pass@proxy.example.com", "", ProtocolAuto, "proxy.example.com:443", false},
+		{"h2://user:pass@proxy.example.com:8443", "", ProtocolHTTP2, "proxy.example.com:8443", false},
+		{"h3://user:pass@proxy.example.com", "", ProtocolHTTP3, "proxy.example.com:443", false},
+		{"https://proxy.example.com", "http/3", ProtocolHTTP3, "proxy.example.com:443", false},
+		{"https://proxy.example.com", "http2", ProtocolHTTP2, "proxy.example.com:443", false},
+		{"https://proxy.example.com", "http/1.1", ProtocolHTTP1, "proxy.example.com:443", false},
+		{"http://proxy.example.com", "", ProtocolHTTP1, "proxy.example.com:80", false},
+		{"http://proxy.example.com", "h3", "", "", true},
+		{"h3://proxy.example.com", "h2", "", "", true},
+		{"https://proxy.example.com", "h9", "", "", true},
+	}
+
+	for _, tc := range cases {
+		cfg, err := ParseUpstreamWithProtocol(tc.url, tc.proto, true)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("expected error for (%q, %q)", tc.url, tc.proto)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ParseUpstreamWithProtocol(%q, %q) failed: %v", tc.url, tc.proto, err)
+		}
+		if cfg.Protocol != tc.want || cfg.UpstreamAddr != tc.wantAddr {
+			t.Errorf("got (%s, %s), want (%s, %s)", cfg.Protocol, cfg.UpstreamAddr, tc.want, tc.wantAddr)
+		}
+	}
+}
+
+func generateSelfSignedCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+	}
+}
+
+type flushWriter struct {
+	io.Writer
+	flusher http.Flusher
+}
+
+func (f flushWriter) Write(p []byte) (int, error) {
+	n, err := f.Writer.Write(p)
+	if f.flusher != nil {
+		f.flusher.Flush()
+	}
+	return n, err
+}
+
+func startMockH2Upstream(t *testing.T, expectedUser, expectedPass string) string {
+	t.Helper()
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(expectedUser+":"+expectedPass))
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Proxy-Authorization") != wantAuth {
+			http.Error(w, "proxy auth required", http.StatusProxyAuthRequired)
+			return
+		}
+		if r.Method == http.MethodConnect {
+			targetConn, err := net.Dial("tcp", r.Host)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer targetConn.Close()
+
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			if fl != nil {
+				fl.Flush()
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(targetConn, r.Body)
+				if tc, ok := targetConn.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(flushWriter{Writer: w, flusher: fl}, targetConn)
+			}()
+			wg.Wait()
+			return
+		}
+
+		w.Header().Set("X-Proto", r.Proto)
+		_, _ = io.WriteString(w, "h2-http-ok")
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		NextProtos: []string{"h2", "http/1.1"},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	u, _ := url.Parse(srv.URL)
+	u.User = url.UserPassword(expectedUser, expectedPass)
+	return u.String()
+}
+
+func TestRelay_H2AndAutoUpstream(t *testing.T) {
+	upstreamURL := startMockH2Upstream(t, "alice", "s3cr3t")
+
+	targetTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "hello-over-h2-connect")
+	}))
+	defer targetTLS.Close()
+
+	for _, proto := range []string{"auto", "h2"} {
+		t.Run("protocol="+proto, func(t *testing.T) {
+			cfg, err := ParseUpstreamWithProtocol(upstreamURL, proto, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			relay, err := NewRelay(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer relay.Close()
+
+			localProxy := httptest.NewServer(relay)
+			defer localProxy.Close()
+			localProxyURL, _ := url.Parse(localProxy.URL)
+
+			client := &http.Client{
+				Transport: &http.Transport{
+					Proxy: http.ProxyURL(localProxyURL),
+					TLSClientConfig: &tls.Config{
+						InsecureSkipVerify: true,
+					},
+				},
+			}
+
+			// Plain HTTP over h2 upstream
+			resp, err := client.Get("http://example.internal/h2")
+			if err != nil {
+				t.Fatalf("plain HTTP over h2 upstream failed: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if string(body) != "h2-http-ok" || resp.Header.Get("X-Proto") != "HTTP/2.0" {
+				t.Fatalf("unexpected response: body=%q proto=%q", string(body), resp.Header.Get("X-Proto"))
+			}
+
+			// HTTPS CONNECT tunnel over h2 upstream
+			resp2, err := client.Get(targetTLS.URL + "/tunnel")
+			if err != nil {
+				t.Fatalf("HTTPS CONNECT over h2 upstream failed: %v", err)
+			}
+			body2, _ := io.ReadAll(resp2.Body)
+			resp2.Body.Close()
+			if string(body2) != "hello-over-h2-connect" {
+				t.Fatalf("unexpected CONNECT body: %q", string(body2))
+			}
+		})
+	}
+}
+
+func startMockH3Upstream(t *testing.T, expectedUser, expectedPass string) string {
+	t.Helper()
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(expectedUser+":"+expectedPass))
+	cert := generateSelfSignedCert(t)
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &http3.Server{
+		TLSConfig: http3.ConfigureTLSConfig(&tls.Config{
+			Certificates: []tls.Certificate{cert},
+		}),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Proxy-Authorization") != wantAuth {
+				http.Error(w, "proxy auth required", http.StatusProxyAuthRequired)
+				return
+			}
+			if r.Method == http.MethodConnect {
+				targetConn, err := net.Dial("tcp", r.Host)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadGateway)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				str := w.(http3.HTTPStreamer).HTTPStream()
+
+				go func() {
+					defer targetConn.Close()
+					defer str.Close()
+					var wg sync.WaitGroup
+					wg.Add(2)
+					go func() {
+						defer wg.Done()
+						_, _ = io.Copy(targetConn, str)
+						if tc, ok := targetConn.(*net.TCPConn); ok {
+							_ = tc.CloseWrite()
+						}
+					}()
+					go func() {
+						defer wg.Done()
+						_, _ = io.Copy(str, targetConn)
+					}()
+					wg.Wait()
+				}()
+				return
+			}
+
+			w.Header().Set("X-Proto", r.Proto)
+			_, _ = io.WriteString(w, "h3-http-ok")
+		}),
+	}
+
+	go func() {
+		_ = srv.Serve(pc)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = pc.Close()
+	})
+
+	u := &url.URL{
+		Scheme: "h3",
+		User:   url.UserPassword(expectedUser, expectedPass),
+		Host:   pc.LocalAddr().String(),
+	}
+	return u.String()
+}
+
+func TestRelay_H3Upstream(t *testing.T) {
+	upstreamURL := startMockH3Upstream(t, "alice", "s3cr3t")
+
+	cfg, err := ParseUpstream(upstreamURL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay, err := NewRelay(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+
+	localProxy := httptest.NewServer(relay)
+	defer localProxy.Close()
+	localProxyURL, _ := url.Parse(localProxy.URL)
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(localProxyURL),
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+			},
+		},
+	}
+
+	// Plain HTTP over h3 upstream
+	resp, err := client.Get("http://example.internal/h3")
+	if err != nil {
+		t.Fatalf("plain HTTP over h3 upstream failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "h3-http-ok" || resp.Header.Get("X-Proto") != "HTTP/3.0" {
+		t.Fatalf("unexpected response: body=%q proto=%q", string(body), resp.Header.Get("X-Proto"))
+	}
+
+	// HTTPS CONNECT tunnel over h3 upstream
+	targetTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "hello-over-h3-connect")
+	}))
+	defer targetTLS.Close()
+
+	resp2, err := client.Get(targetTLS.URL + "/tunnel")
+	if err != nil {
+		t.Fatalf("HTTPS CONNECT over h3 upstream failed: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if string(body2) != "hello-over-h3-connect" {
+		t.Fatalf("unexpected CONNECT body: %q", string(body2))
 	}
 }
