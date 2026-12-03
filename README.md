@@ -57,13 +57,14 @@ noproxy = "noproxy.txt"
 [proxy]
 listen = ":3128"
 upstream = "https://upstream.example.com:443"
+protocol = "auto" # auto (h2/h1 ALPN), h1, h2, or h3 (or use h2:// / h3:// in upstream)
 username = "your-username"
 password = "your-password"
 insecure = false
 pac_routing = true
 ```
 
-Precedence order (lowest to highest): built-in defaults < TOML config < environment variables (`UPSTREAM_PROXY`, `UPSTREAM_INSECURE`, `PROXY_PAC_ROUTING`) < explicit CLI flags.
+Precedence order (lowest to highest): built-in defaults < TOML config < environment variables (`UPSTREAM_PROXY`, `UPSTREAM_PROTOCOL`, `UPSTREAM_INSECURE`, `PROXY_PAC_ROUTING`) < explicit CLI flags.
 
 ### CLI Flags
 
@@ -72,7 +73,8 @@ Precedence order (lowest to highest): built-in defaults < TOML config < environm
 | `--config` | `$XDG_CONFIG_HOME/pac-server/config.toml` (`~/.config/pac-server/config.toml`) | Path to TOML config file (skipped silently if default path does not exist) |
 | `-h` | `:1080` | PAC server listen address |
 | `-l` | `:3128` | Local HTTP/HTTPS proxy listen address (started when upstream is configured) |
-| `-u` | `$UPSTREAM_PROXY` | Upstream HTTPS/HTTP proxy URL (e.g. `https://user:pass@host:443`) |
+| `-u` | `$UPSTREAM_PROXY` | Upstream proxy URL (`https://`, `http://`, `h2://`, or `h3://`, e.g. `https://user:pass@host:443`) |
+| `-proto` | `auto` (`$UPSTREAM_PROTOCOL`) | Upstream protocol: `auto` (`h2`/`h1` ALPN), `h1`, `h2`, or `h3` |
 | `-k` | `$UPSTREAM_INSECURE` | Skip TLS certificate verification for upstream HTTPS proxy (`false` by default) |
 | `-r` | `true` (`$PROXY_PAC_ROUTING`) | Route only PAC-matched domains via upstream; send unmatched/`noproxy` traffic direct |
 | `-s` | `PROXY 127.0.0.1:3128` | Proxy server address |
@@ -93,16 +95,21 @@ sub.example.org
 - `example.com` matches `example.com` and all subdomains (e.g. `www.example.com`)
 - Lines starting with `!` or `[` are treated as comments and ignored
 
-#### TLD Matching
+#### TLD, IP & CIDR Matching
 
-You can match entire TLDs by prefixing with a dot:
+You can match entire TLDs by prefixing with a dot, or match IPv4/IPv6 addresses and CIDR subnets directly:
 
 ```
 .ai
 .dev
+10.0.0.0/8
+192.168.0.0/16
+172.16.0.0/12
+fd00::/8
 ```
 
 - `.ai` matches **all** `.ai` domains (e.g. `x.ai`, `foo.bar.ai`)
+- `10.0.0.0/8` / `192.168.0.0/16` / `fd00::/8` match matching IP literals in both the generated PAC and the local proxy router
 
 #### Evaluation Order
 

@@ -8,6 +8,8 @@ noproxy = "noproxy.txt"
 [proxy]
 listen = ":3128"
 upstream = "https://upstream.example.com:443"
+# Upstream protocol: auto (h2/h1 ALPN), h1, h2, or h3 (also supports h2:// or h3:// scheme in upstream)
+protocol = "auto"
 # Credentials can also be embedded directly in upstream: https://user:pass@upstream.example.com:443
 username = "your-username"
 password = "your-password"
