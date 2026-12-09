@@ -6,11 +6,12 @@ domains = "domains.txt"
 noproxy = "noproxy.txt"
 
 [log]
-# Output target: "stderr" | "stdout" | "-" | "off" | "/path/to/proxy-server.log"
-# Supports comma-separated targets (e.g. "stderr,~/.local/state/proxy-server/proxy-server.log")
-output = "stderr"
-# Format: "console" (or "text") | "json"
-format = "console"
+# Output target: "stdio" (default: debug/info -> stdout, warn/error -> stderr) | "stderr" | "stdout" | "-" | "off" | "/path/to/proxy-server.log"
+# Supports comma-separated targets (e.g. "stdio,~/.local/state/proxy-server/proxy-server.log")
+output = "stdio"
+# Format: "console" (Squid-style) or "json" (JSON Lines)
+# Omit (or set "auto") to default to "console" for stdio targets and "json" for file targets
+# format = "console"
 # Level: "debug" | "info" | "warn" | "error"
 level = "info"
 # File rotation via lumberjack (applies when output contains a file path)

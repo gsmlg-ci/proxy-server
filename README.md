@@ -55,8 +55,8 @@ domains = "domains.txt"
 noproxy = "noproxy.txt"
 
 [log]
-output = "stderr"   # "stderr", "stdout"/"-", "off", file path, or comma-separated targets
-format = "console"  # "console" (or "text") or "json"
+output = "stdio"    # "stdio" (info->stdout, warn/error->stderr), "stderr", "stdout"/"-", "off", file path, or comma-separated targets
+# format = "console" # "console" (Squid-style) or "json"; default: console for stdio, json for files
 level = "info"      # "debug", "info", "warn", or "error"
 max_size_mb = 50    # lumberjack max size in MB before rotation
 max_backups = 5     # max rotated backup files to retain
@@ -97,19 +97,20 @@ Precedence order (lowest to highest): built-in defaults < TOML config < environm
 | `-d` | `domains.txt` | Path to extra proxy domains file (one domain per line). Skipped if file does not exist |
 | `-n` | `noproxy.txt` | Path to noproxy domains file (one domain per line). Matched domains always go DIRECT. Skipped if file does not exist |
 | `-p` | `false` | Print parsed hosts and exit |
-| `-log` | `stderr` (`$LOG_OUTPUT`) | Global zap log output: `stderr`, `stdout`/`-`, `off`, file path, or comma-separated targets (files auto-rotate with lumberjack) |
-| `-log-format` | `console` (`$LOG_FORMAT`) | Global log format: `console` (`text`) or `json` |
+| `-log` | `stdio` (`$LOG_OUTPUT`) | Global zap log output: `stdio` (`debug`/`info` -> `stdout`, `warn`/`error` -> `stderr`), `stderr`, `stdout`/`-`, `off`, file path, or comma-separated targets (files auto-rotate with lumberjack) |
+| `-log-format` | auto (`console` for stdio, `json` for files; `$LOG_FORMAT`) | Global log format: `console` (Squid-style) or `json` |
 | `-log-level` | `info` (`$LOG_LEVEL`) | Global log level: `debug`, `info`, `warn`, or `error` |
 | `-proxy-log` | inherits `-log` (`$PROXY_LOG_OUTPUT`) | Override proxy access log output (e.g. write access logs to a dedicated file or `stdout`) |
-| `-proxy-log-format` | inherits `-log-format` (`$PROXY_LOG_FORMAT`) | Override proxy access log format (`console`/`text` or `json`) |
+| `-proxy-log-format` | inherits `-log-format` (`$PROXY_LOG_FORMAT`) | Override proxy access log format (`console` or `json`) |
 | `-proxy-log-level` | inherits `-log-level` (`$PROXY_LOG_LEVEL`) | Override proxy access log level (`debug` also logs `connect open` events) |
 
 ### Logging (`zap` + `lumberjack`)
 
 All server, PAC, and proxy relay logs use structured [`go.uber.org/zap`](https://pkg.go.dev/go.uber.org/zap) logging with automatic file rotation via [`lumberjack.v2`](https://pkg.go.dev/gopkg.in/natefinch/lumberjack.v2):
 
-- **Stdio or file**: Set `output` to `stderr`, `stdout` (or `-`), `off`, a file path (supports `~/`), or a comma-separated list like `stderr,~/.local/state/proxy-server/proxy-server.log`.
-- **Dedicated proxy access log**: By default, proxy access logs inherit `[log]`. Set `[proxy.log]` (or `-proxy-log` / `PROXY_LOG_*`) to split proxy traffic logs into their own file or `stdout` JSON stream (e.g. `proxy-server -proxy-log stdout -proxy-log-format json | jq`).
+- **Stdio or file**: Set `output` to `stdio` (default: routes `debug`/`info` to `stdout` and `warn`/`error` to `stderr`), `stderr`, `stdout` (or `-`), `off`, a file path (supports `~/`), or a comma-separated list like `stdio,~/.local/state/proxy-server/proxy-server.log`.
+- **Two formats (`console` and `json`)**: When `format` is omitted (or `auto`), stdio targets default to **`console`** (Squid-style single-line output: `<ts> <LEVEL> [proxy] <dur> <client> <ROUTE>/<status> <tx>/<rx> <METHOD> <target> proto=... rule=...`) and file targets default to **`json`** (full-line JSON Lines). Either format can be explicitly forced via `format` / `-log-format` / `-proxy-log-format`.
+- **Dedicated proxy access log**: By default, proxy access logs inherit `[log]`. Set `[proxy.log]` (or `-proxy-log` / `PROXY_LOG_*`) to split proxy traffic logs into their own file or `stdout` JSON stream (e.g. `proxy-server -log stderr -proxy-log stdout -proxy-log-format json | jq`).
 - **Proxy log fields**: Each completed HTTP request or `CONNECT` tunnel logs `method`, `target`, `route` (`upstream`/`direct`), `proto` (`direct`/`h1`/`h2`/`h3`), `rule` (`noproxy`/`custom`/`gfwlist`/`default`/`all`), `status`, `tx`/`rx` byte counts, `dur`, and `client`. Setting level to `debug` additionally logs `connect open` when a tunnel is established.
 - **Rotation**: File targets automatically rotate based on `max_size_mb` (default `50`), `max_backups` (default `5`), `max_age_days` (default `14`), and `compress` (default `false`) — also configurable via `LOG_MAX_SIZE_MB` / `LOG_MAX_BACKUPS` / `LOG_MAX_AGE_DAYS` / `LOG_COMPRESS` (and `PROXY_LOG_*` equivalents). Sending `SIGHUP` forces an immediate rotation.
 

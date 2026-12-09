@@ -12,9 +12,9 @@ Runtime flags:
   - `-d`: path to extra domains file (`domains.txt`), checked before gfwlist (higher priority); auto-reloads on file change, cache invalidates automatically
   - `-n`: path to noproxy domains file (`noproxy.txt`), checked first — matched domains always go DIRECT; auto-reloads on file change
   - `-p`: prints all domains (noproxy + domains.txt + gfwlist) and exits
-  - `-log`: global zap log output (`stderr`, `stdout`/`-`, `off`, file path, or comma-separated targets; default `stderr`; also via `LOG_OUTPUT` / `log.output`; file outputs auto-rotate via lumberjack)
-  - `-log-format`: global log format (`console`/`text` or `json`; default `console`; also via `LOG_FORMAT` / `log.format`)
+  - `-log`: global zap log output (`stdio` [debug/info -> stdout, warn/error -> stderr], `stderr`, `stdout`/`-`, `off`, file path, or comma-separated targets; default `stdio`; also via `LOG_OUTPUT` / `log.output`; file outputs auto-rotate via lumberjack)
+  - `-log-format`: global log format (`console` [Squid-style] or `json`; default: `console` for stdio, `json` for files; also via `LOG_FORMAT` / `log.format`)
   - `-log-level`: global log level (`debug`, `info`, `warn`, `error`; default `info`; also via `LOG_LEVEL` / `log.level`)
   - `-proxy-log`: override proxy access log output (inherits global `-log` by default; also via `PROXY_LOG_OUTPUT` / `proxy.log.output`)
-  - `-proxy-log-format`: override proxy access log format (inherits global `-log-format` by default; also via `PROXY_LOG_FORMAT` / `proxy.log.format`)
+  - `-proxy-log-format`: override proxy access log format (`console` or `json`; inherits global `-log-format` by default; also via `PROXY_LOG_FORMAT` / `proxy.log.format`)
   - `-proxy-log-level`: override proxy access log level (inherits global `-log-level` by default; also via `PROXY_LOG_LEVEL` / `proxy.log.level`)
