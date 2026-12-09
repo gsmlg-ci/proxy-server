@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	DefaultOutput     = "stderr"
-	DefaultFormat     = "console"
+	DefaultOutput     = "stdio"
+	DefaultFormat     = "" // auto: console for stdio targets, json for file targets
 	DefaultLevel      = "info"
 	DefaultMaxSizeMB  = 50
 	DefaultMaxBackups = 5
@@ -64,14 +64,52 @@ func ParseLevel(raw string) (zapcore.Level, error) {
 }
 
 // NormalizeFormat validates and normalizes a log format name.
+// Empty string or "auto" selects the per-target default: console for stdio, json for files.
 func NormalizeFormat(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "console", "text":
+	case "", "auto":
+		return "", nil
+	case "console":
 		return "console", nil
 	case "json":
 		return "json", nil
 	default:
-		return "", fmt.Errorf("unsupported log format %q (expected console, text, or json)", raw)
+		return "", fmt.Errorf("unsupported log format %q (expected console or json)", raw)
+	}
+}
+
+// DescribeFormat returns the effective format label for output/format for display in startup logs.
+func DescribeFormat(output, format string) string {
+	norm, err := NormalizeFormat(format)
+	if err != nil {
+		return format
+	}
+	if norm != "" {
+		return norm
+	}
+	targets, disabled, err := parseTargets(output)
+	if err != nil {
+		return "auto"
+	}
+	if disabled {
+		return "off"
+	}
+	var hasStdio, hasFile bool
+	for _, t := range targets {
+		switch t {
+		case "stdio", "stdout", "stderr":
+			hasStdio = true
+		default:
+			hasFile = true
+		}
+	}
+	switch {
+	case hasStdio && hasFile:
+		return "stdio=console,file=json"
+	case hasFile:
+		return "json"
+	default:
+		return "console"
 	}
 }
 
@@ -130,50 +168,89 @@ func (m *Manager) Build(opts Options) (*zap.Logger, error) {
 		return zap.NewNop(), nil
 	}
 
-	encoder := buildEncoder(format)
+	stdioFormat := format
+	if stdioFormat == "" {
+		stdioFormat = "console"
+	}
+	fileFormat := format
+	if fileFormat == "" {
+		fileFormat = "json"
+	}
+	stdioEncoder := buildEncoder(stdioFormat)
+	fileEncoder := buildEncoder(fileFormat)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	seen := make(map[string]struct{}, len(targets))
-	syncers := make([]zapcore.WriteSyncer, 0, len(targets))
+	var useStdio, useStdout, useStderr bool
+	seenFiles := make(map[string]struct{}, len(targets))
+	fileSyncers := make([]zapcore.WriteSyncer, 0, len(targets))
 	for _, target := range targets {
 		switch target {
+		case "stdio":
+			useStdio = true
 		case "stdout":
-			if _, ok := seen["stdout"]; !ok {
-				seen["stdout"] = struct{}{}
-				syncers = append(syncers, m.stdout)
-			}
+			useStdout = true
 		case "stderr":
-			if _, ok := seen["stderr"]; !ok {
-				seen["stderr"] = struct{}{}
-				syncers = append(syncers, m.stderr)
-			}
+			useStderr = true
 		default:
 			resolved, err := m.resolveFilePath(target)
 			if err != nil {
 				return nil, err
 			}
-			key := "file:" + resolved
-			if _, ok := seen[key]; ok {
+			if _, ok := seenFiles[resolved]; ok {
 				continue
 			}
-			seen[key] = struct{}{}
+			seenFiles[resolved] = struct{}{}
 
 			rotator, err := m.getOrCreateRotatorLocked(resolved, opts)
 			if err != nil {
 				return nil, err
 			}
-			syncers = append(syncers, rotator.syncer)
+			fileSyncers = append(fileSyncers, rotator.syncer)
 		}
 	}
 
-	ws := syncers[0]
-	if len(syncers) > 1 {
-		ws = zapcore.NewMultiWriteSyncer(syncers...)
+	stdioAllSyncers := make([]zapcore.WriteSyncer, 0, 2)
+	if useStdout {
+		stdioAllSyncers = append(stdioAllSyncers, m.stdout)
+	}
+	if useStderr {
+		stdioAllSyncers = append(stdioAllSyncers, m.stderr)
 	}
 
-	core := zapcore.NewCore(encoder, ws, level)
+	cores := make([]zapcore.Core, 0, 4)
+	if len(stdioAllSyncers) > 0 {
+		ws := stdioAllSyncers[0]
+		if len(stdioAllSyncers) > 1 {
+			ws = zapcore.NewMultiWriteSyncer(stdioAllSyncers...)
+		}
+		cores = append(cores, zapcore.NewCore(stdioEncoder.Clone(), ws, level))
+	}
+	if useStdio && !useStdout && level < zapcore.WarnLevel {
+		infoEnabler := zap.LevelEnablerFunc(func(lvl zapcore.Level) bool {
+			return lvl >= level && lvl < zapcore.WarnLevel
+		})
+		cores = append(cores, zapcore.NewCore(stdioEncoder.Clone(), m.stdout, infoEnabler))
+	}
+	if useStdio && !useStderr {
+		errEnabler := zap.LevelEnablerFunc(func(lvl zapcore.Level) bool {
+			return lvl >= level && lvl >= zapcore.WarnLevel
+		})
+		cores = append(cores, zapcore.NewCore(stdioEncoder.Clone(), m.stderr, errEnabler))
+	}
+	if len(fileSyncers) > 0 {
+		ws := fileSyncers[0]
+		if len(fileSyncers) > 1 {
+			ws = zapcore.NewMultiWriteSyncer(fileSyncers...)
+		}
+		cores = append(cores, zapcore.NewCore(fileEncoder.Clone(), ws, level))
+	}
+
+	core := cores[0]
+	if len(cores) > 1 {
+		core = zapcore.NewTee(cores...)
+	}
 	logger := zap.New(core)
 	m.loggers = append(m.loggers, logger)
 	return logger, nil
@@ -306,6 +383,8 @@ func parseTargets(raw string) ([]string, bool, error) {
 		switch strings.ToLower(token) {
 		case "off", "none", "discard":
 			sawOff = true
+		case "stdio":
+			targets = append(targets, "stdio")
 		case "stdout", "-":
 			targets = append(targets, "stdout")
 		case "stderr":
@@ -341,17 +420,7 @@ func buildEncoder(format string) zapcore.Encoder {
 			EncodeName:     zapcore.FullNameEncoder,
 		})
 	}
-	return zapcore.NewConsoleEncoder(zapcore.EncoderConfig{
-		TimeKey:        "ts",
-		LevelKey:       "level",
-		NameKey:        "logger",
-		MessageKey:     "msg",
-		LineEnding:     zapcore.DefaultLineEnding,
-		EncodeLevel:    zapcore.CapitalLevelEncoder,
-		EncodeTime:     zapcore.ISO8601TimeEncoder,
-		EncodeDuration: zapcore.StringDurationEncoder,
-		EncodeName:     zapcore.FullNameEncoder,
-	})
+	return newConsoleEncoder()
 }
 
 func isBenignSyncError(err error) bool {
