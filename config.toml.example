@@ -5,6 +5,20 @@ gfwlist = "gfwlist.txt"
 domains = "domains.txt"
 noproxy = "noproxy.txt"
 
+[log]
+# Output target: "stderr" | "stdout" | "-" | "off" | "/path/to/proxy-server.log"
+# Supports comma-separated targets (e.g. "stderr,~/.local/state/proxy-server/proxy-server.log")
+output = "stderr"
+# Format: "console" (or "text") | "json"
+format = "console"
+# Level: "debug" | "info" | "warn" | "error"
+level = "info"
+# File rotation via lumberjack (applies when output contains a file path)
+max_size_mb = 50
+max_backups = 5
+max_age_days = 14
+compress = false
+
 [proxy]
 listen = ":3128"
 upstream = "https://upstream.example.com:443"
@@ -16,3 +30,13 @@ password = "your-password"
 insecure = false
 # Only route PAC-matched domains through upstream; unmatched domains go direct (default: true)
 pac_routing = true
+
+# Optional: override logging specifically for proxy access logs (inherits [log] for omitted fields)
+# [proxy.log]
+# output = "~/.local/state/proxy-server/proxy-access.log"
+# format = "json"
+# level = "info"
+# max_size_mb = 50
+# max_backups = 5
+# max_age_days = 14
+# compress = true

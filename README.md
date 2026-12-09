@@ -38,7 +38,7 @@ docker run -d -p 1080:1080 -p 3128:3128 \
 # Run with TOML config file
 proxy-server --config /path/to/config.toml
 
-# Or place the config at $XDG_CONFIG_HOME/pac-server/config.toml (default: ~/.config/pac-server/config.toml)
+# Or place the config at $XDG_CONFIG_HOME/proxy-server/config.toml (default: ~/.config/proxy-server/config.toml)
 proxy-server
 ```
 
@@ -54,6 +54,15 @@ gfwlist = "gfwlist.txt"
 domains = "domains.txt"
 noproxy = "noproxy.txt"
 
+[log]
+output = "stderr"   # "stderr", "stdout"/"-", "off", file path, or comma-separated targets
+format = "console"  # "console" (or "text") or "json"
+level = "info"      # "debug", "info", "warn", or "error"
+max_size_mb = 50    # lumberjack max size in MB before rotation
+max_backups = 5     # max rotated backup files to retain
+max_age_days = 14   # max days to retain rotated backups
+compress = false    # gzip compress rotated backups
+
 [proxy]
 listen = ":3128"
 upstream = "https://upstream.example.com:443"
@@ -62,15 +71,21 @@ username = "your-username"
 password = "your-password"
 insecure = false
 pac_routing = true
+
+# Optional: route proxy access logs separately (omitted fields inherit [log])
+# [proxy.log]
+# output = "~/.local/state/proxy-server/proxy-access.log"
+# format = "json"
+# level = "info"
 ```
 
-Precedence order (lowest to highest): built-in defaults < TOML config < environment variables (`UPSTREAM_PROXY`, `UPSTREAM_PROTOCOL`, `UPSTREAM_INSECURE`, `PROXY_PAC_ROUTING`) < explicit CLI flags.
+Precedence order (lowest to highest): built-in defaults < TOML config < environment variables (`UPSTREAM_PROXY`, `UPSTREAM_PROTOCOL`, `UPSTREAM_INSECURE`, `PROXY_PAC_ROUTING`, `LOG_*`, `PROXY_LOG_*`) < explicit CLI flags.
 
 ### CLI Flags
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--config` | `$XDG_CONFIG_HOME/pac-server/config.toml` (`~/.config/pac-server/config.toml`) | Path to TOML config file (skipped silently if default path does not exist) |
+| `--config` | `$XDG_CONFIG_HOME/proxy-server/config.toml` (`~/.config/proxy-server/config.toml`) | Path to TOML config file (skipped silently if default path does not exist) |
 | `-h` | `:1080` | PAC server listen address |
 | `-l` | `:3128` | Local HTTP/HTTPS proxy listen address (started when upstream is configured) |
 | `-u` | `$UPSTREAM_PROXY` | Upstream proxy URL (`https://`, `http://`, `h2://`, or `h3://`, e.g. `https://user:pass@host:443`) |
@@ -82,6 +97,79 @@ Precedence order (lowest to highest): built-in defaults < TOML config < environm
 | `-d` | `domains.txt` | Path to extra proxy domains file (one domain per line). Skipped if file does not exist |
 | `-n` | `noproxy.txt` | Path to noproxy domains file (one domain per line). Matched domains always go DIRECT. Skipped if file does not exist |
 | `-p` | `false` | Print parsed hosts and exit |
+| `-log` | `stderr` (`$LOG_OUTPUT`) | Global zap log output: `stderr`, `stdout`/`-`, `off`, file path, or comma-separated targets (files auto-rotate with lumberjack) |
+| `-log-format` | `console` (`$LOG_FORMAT`) | Global log format: `console` (`text`) or `json` |
+| `-log-level` | `info` (`$LOG_LEVEL`) | Global log level: `debug`, `info`, `warn`, or `error` |
+| `-proxy-log` | inherits `-log` (`$PROXY_LOG_OUTPUT`) | Override proxy access log output (e.g. write access logs to a dedicated file or `stdout`) |
+| `-proxy-log-format` | inherits `-log-format` (`$PROXY_LOG_FORMAT`) | Override proxy access log format (`console`/`text` or `json`) |
+| `-proxy-log-level` | inherits `-log-level` (`$PROXY_LOG_LEVEL`) | Override proxy access log level (`debug` also logs `connect open` events) |
+
+### Logging (`zap` + `lumberjack`)
+
+All server, PAC, and proxy relay logs use structured [`go.uber.org/zap`](https://pkg.go.dev/go.uber.org/zap) logging with automatic file rotation via [`lumberjack.v2`](https://pkg.go.dev/gopkg.in/natefinch/lumberjack.v2):
+
+- **Stdio or file**: Set `output` to `stderr`, `stdout` (or `-`), `off`, a file path (supports `~/`), or a comma-separated list like `stderr,~/.local/state/proxy-server/proxy-server.log`.
+- **Dedicated proxy access log**: By default, proxy access logs inherit `[log]`. Set `[proxy.log]` (or `-proxy-log` / `PROXY_LOG_*`) to split proxy traffic logs into their own file or `stdout` JSON stream (e.g. `proxy-server -proxy-log stdout -proxy-log-format json | jq`).
+- **Proxy log fields**: Each completed HTTP request or `CONNECT` tunnel logs `method`, `target`, `route` (`upstream`/`direct`), `proto` (`direct`/`h1`/`h2`/`h3`), `rule` (`noproxy`/`custom`/`gfwlist`/`default`/`all`), `status`, `tx`/`rx` byte counts, `dur`, and `client`. Setting level to `debug` additionally logs `connect open` when a tunnel is established.
+- **Rotation**: File targets automatically rotate based on `max_size_mb` (default `50`), `max_backups` (default `5`), `max_age_days` (default `14`), and `compress` (default `false`) — also configurable via `LOG_MAX_SIZE_MB` / `LOG_MAX_BACKUPS` / `LOG_MAX_AGE_DAYS` / `LOG_COMPRESS` (and `PROXY_LOG_*` equivalents). Sending `SIGHUP` forces an immediate rotation.
+
+### Upstream Protocols (`h1` / `h2` / `h3`)
+
+When connecting to an HTTPS upstream proxy, `proxy-server` supports HTTP/1.1 (`h1`), HTTP/2 (`h2`), and HTTP/3 over QUIC (`h3`):
+
+- **`auto` (default)**: Negotiates `h2` or `http/1.1` over TCP TLS ALPN. It does **not** automatically switch to `h3` (UDP/QUIC).
+- **`h2`**: Multiplexes HTTP requests and `CONNECT` tunnels over a single TLS HTTP/2 connection (`NextProtos: ["h2"]`).
+- **`h3`**: Multiplexes HTTP requests and `CONNECT` tunnels over QUIC/HTTP3 (UDP). Must be enabled explicitly.
+
+#### How to configure `h3`
+
+Choose any of the following methods:
+
+1. **TOML config file** (`~/.config/proxy-server/config.toml` or `--config`):
+
+   ```toml
+   [proxy]
+   listen = ":3128"
+   upstream = "https://upstream.example.com:443"
+   protocol = "h3"
+   username = "your-username"
+   password = "your-password"
+   ```
+
+   Or specify the `h3://` scheme directly in `upstream`:
+
+   ```toml
+   [proxy]
+   listen = ":3128"
+   upstream = "h3://upstream.example.com:443"
+   username = "your-username"
+   password = "your-password"
+   ```
+
+2. **CLI flags**:
+
+   ```bash
+   proxy-server -u "h3://user:pass@upstream.example.com:443"
+   # or
+   proxy-server -u "https://user:pass@upstream.example.com:443" -proto h3
+   ```
+
+3. **Environment variables** (e.g. Docker):
+
+   ```bash
+   docker run -d -p 1080:1080 -p 3128:3128 \
+     -e UPSTREAM_PROXY="https://user:pass@upstream.example.com:443" \
+     -e UPSTREAM_PROTOCOL="h3" \
+     gsmlg/proxy-server:latest -h ":1080" -l ":3128" -s "PROXY 127.0.0.1:3128"
+   ```
+
+> **Notes for `h3`:**
+> - Ensure your upstream proxy server listens for **HTTP/3 over UDP/QUIC** on the same port and that firewalls/security groups allow **UDP** traffic on that port.
+> - On startup, check the log line for `protocol=h3` to confirm HTTP/3 is active.
+> - On macOS with `launchctl`, restart after editing `config.toml`:
+>   ```bash
+>   launchctl kickstart -k gui/$(id -u)/com.gsmlg.proxy-server
+>   ```
 
 ### Domain Files
 
@@ -147,15 +235,15 @@ make install
 
 ### 2. Create config file
 
-Create `~/.config/pac-server/config.toml` (with `chmod 600` to protect upstream credentials):
+Create `~/.config/proxy-server/config.toml` (with `chmod 600` to protect upstream credentials):
 
 ```bash
-mkdir -p ~/.config/pac-server ~/.local/state/proxy-server
-cp config.toml.example ~/.config/pac-server/config.toml
-chmod 600 ~/.config/pac-server/config.toml
+mkdir -p ~/.config/proxy-server ~/.local/state/proxy-server
+cp config.toml.example ~/.config/proxy-server/config.toml
+chmod 600 ~/.config/proxy-server/config.toml
 ```
 
-Edit `~/.config/pac-server/config.toml` with your upstream HTTPS proxy and credentials:
+Edit `~/.config/proxy-server/config.toml` with your upstream HTTPS proxy and credentials:
 
 ```toml
 [pac]
@@ -173,7 +261,7 @@ password = "your-password"
 insecure = false
 ```
 
-Optional custom domain rules can also be placed in `~/.config/pac-server/domains.txt` and `~/.config/pac-server/noproxy.txt` (auto-reloaded without restarting).
+Optional custom domain rules can also be placed in `~/.config/proxy-server/domains.txt` and `~/.config/proxy-server/noproxy.txt` (auto-reloaded without restarting).
 
 ### 3. Create LaunchAgent plist
 
@@ -208,7 +296,7 @@ Or create `~/Library/LaunchAgents/com.gsmlg.proxy-server.plist` manually (replac
   <key>KeepAlive</key>
   <true/>
   <key>WorkingDirectory</key>
-  <string>/Users/<USER>/.config/pac-server</string>
+  <string>/Users/<USER>/.config/proxy-server</string>
   <key>StandardOutPath</key>
   <string>/Users/<USER>/.local/state/proxy-server/proxy-server.out.log</string>
   <key>StandardErrorPath</key>
