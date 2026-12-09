@@ -20,7 +20,7 @@
   <key>KeepAlive</key>
   <true/>
   <key>WorkingDirectory</key>
-  <string>__HOME__/.config/pac-server</string>
+  <string>__HOME__/.config/proxy-server</string>
   <key>StandardOutPath</key>
   <string>__HOME__/.local/state/proxy-server/proxy-server.out.log</string>
   <key>StandardErrorPath</key>
