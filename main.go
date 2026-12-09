@@ -320,11 +320,11 @@ func init() {
 	flag.StringVar(&gfwlistPath, "g", defaultGFWListPath, "Path to gfwlist.txt (base64 or plain text). If missing and default path is used, embedded gfwlist is used.")
 	flag.StringVar(&domainsPath, "d", defaultDomainsPath, "Path to extra domains file (one domain per line). Skipped if file does not exist.")
 	flag.StringVar(&noproxyPath, "n", defaultNoproxyPath, "Path to noproxy domains file (one domain per line). Matched domains always go DIRECT. Skipped if file does not exist.")
-	flag.StringVar(&logOutput, "log", logging.DefaultOutput, "Global log output: stderr, stdout/-, off, file path, or comma-separated targets. Can also be set via LOG_OUTPUT.")
-	flag.StringVar(&logFormat, "log-format", logging.DefaultFormat, "Global log format: console (text) or json. Can also be set via LOG_FORMAT.")
+	flag.StringVar(&logOutput, "log", logging.DefaultOutput, "Global log output: stdio (info->stdout, warn/error->stderr), stderr, stdout/-, off, file path, or comma-separated targets. Can also be set via LOG_OUTPUT.")
+	flag.StringVar(&logFormat, "log-format", logging.DefaultFormat, "Global log format: console (Squid-style) or json (default: console for stdio, json for files). Can also be set via LOG_FORMAT.")
 	flag.StringVar(&logLevel, "log-level", logging.DefaultLevel, "Global log level: debug, info, warn, or error. Can also be set via LOG_LEVEL.")
 	flag.StringVar(&proxyLogOutput, "proxy-log", "", "Override proxy access log output (defaults to global -log). Can also be set via PROXY_LOG_OUTPUT.")
-	flag.StringVar(&proxyLogFormat, "proxy-log-format", "", "Override proxy access log format (defaults to global -log-format). Can also be set via PROXY_LOG_FORMAT.")
+	flag.StringVar(&proxyLogFormat, "proxy-log-format", "", "Override proxy access log format: console or json (defaults to global -log-format). Can also be set via PROXY_LOG_FORMAT.")
 	flag.StringVar(&proxyLogLevel, "proxy-log-level", "", "Override proxy access log level (defaults to global -log-level). Can also be set via PROXY_LOG_LEVEL.")
 }
 
@@ -734,7 +734,7 @@ func run() error {
 	}
 	rootLogger.Info("logging initialized",
 		zap.String("output", opts.Log.Output),
-		zap.String("format", opts.Log.Format),
+		zap.String("format", logging.DescribeFormat(opts.Log.Output, opts.Log.Format)),
 		zap.String("level", opts.Log.Level),
 	)
 
@@ -790,7 +790,7 @@ func run() error {
 			zap.String("mode", routingMode),
 			zap.Bool("insecure", cfg.InsecureTLS),
 			zap.String("proxy_log", opts.ProxyLog.Output),
-			zap.String("proxy_log_format", opts.ProxyLog.Format),
+			zap.String("proxy_log_format", logging.DescribeFormat(opts.ProxyLog.Output, opts.ProxyLog.Format)),
 			zap.String("proxy_log_level", opts.ProxyLog.Level),
 		)
 	}
