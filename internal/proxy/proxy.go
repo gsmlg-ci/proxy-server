@@ -7,15 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go/http3"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 const defaultDialTimeout = 30 * time.Second
@@ -31,11 +33,21 @@ func WithMatcher(m Matcher) Option {
 	}
 }
 
+// WithLogger configures the zap logger used by Relay for proxy access and error logs.
+func WithLogger(logger *zap.Logger) Option {
+	return func(r *Relay) {
+		if logger != nil {
+			r.logger = logger
+		}
+	}
+}
+
 // Relay is an unauthenticated local HTTP/HTTPS proxy that routes traffic to an
 // authenticated upstream HTTPS/HTTP/H2/H3 proxy (for all requests or only PAC-matched hosts).
 type Relay struct {
 	cfg               *Config
 	matcher           Matcher
+	logger            *zap.Logger
 	upstreamTransport *http.Transport
 	directTransport   *http.Transport
 	dialer            *net.Dialer
@@ -43,8 +55,8 @@ type Relay struct {
 	h2                *h2Pool
 	h3                *h3Pool
 
-	autoMu     sync.Mutex
-	autoIsH1   bool
+	autoMu   sync.Mutex
+	autoIsH1 bool
 }
 
 // NewRelay constructs a proxy Relay from a validated Config.
@@ -99,6 +111,7 @@ func NewRelay(cfg *Config, opts ...Option) (*Relay, error) {
 
 	r := &Relay{
 		cfg:               cfg,
+		logger:            zap.NewNop(),
 		upstreamTransport: upstreamTransport,
 		directTransport:   directTransport,
 		dialer:            dialer,
@@ -131,16 +144,50 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.handleHTTP(w, req)
 }
 
-func (r *Relay) shouldUseUpstream(host string) (bool, error) {
+func (r *Relay) resolveRoute(host string) (bool, string, error) {
 	if r.matcher == nil {
-		return true, nil
+		return true, RuleAll, nil
 	}
-	return r.matcher.ShouldProxy(host)
+	if dm, ok := r.matcher.(DetailedMatcher); ok {
+		return dm.MatchRoute(host)
+	}
+	ok, err := r.matcher.ShouldProxy(host)
+	if err != nil {
+		return false, "", err
+	}
+	if ok {
+		return true, "matched", nil
+	}
+	return false, RuleDefault, nil
+}
+
+type countingReadCloser struct {
+	io.ReadCloser
+	n atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	if n > 0 {
+		c.n.Add(int64(n))
+	}
+	return n, err
 }
 
 func (r *Relay) handleHTTP(w http.ResponseWriter, req *http.Request) {
+	start := time.Now()
+	target := req.URL.Redacted()
+
 	if !req.URL.IsAbs() {
 		http.Error(w, "proxy requires an absolute URL or CONNECT request", http.StatusBadRequest)
+		r.logger.Warn("proxy request",
+			zap.String("method", req.Method),
+			zap.String("target", target),
+			zap.Int("status", http.StatusBadRequest),
+			zap.Duration("dur", time.Since(start)),
+			zap.String("client", req.RemoteAddr),
+			zap.String("error", "proxy requires an absolute URL or CONNECT request"),
+		)
 		return
 	}
 
@@ -149,32 +196,68 @@ func (r *Relay) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		targetHost = req.Host
 	}
 
-	useUpstream, err := r.shouldUseUpstream(targetHost)
+	useUpstream, rule, err := r.resolveRoute(targetHost)
 	if err != nil {
-		log.Printf("proxy HTTP routing error for %s: %v", req.URL.Redacted(), err)
 		http.Error(w, fmt.Sprintf("proxy routing error: %v", err), http.StatusBadGateway)
+		r.logger.Error("proxy request",
+			zap.String("method", req.Method),
+			zap.String("target", target),
+			zap.Int("status", http.StatusBadGateway),
+			zap.Duration("dur", time.Since(start)),
+			zap.String("client", req.RemoteAddr),
+			zap.Error(err),
+		)
 		return
 	}
 
 	route := "direct"
+	proto := "direct"
 	if useUpstream {
 		route = "upstream"
+		proto = string(r.cfg.Protocol)
 	}
-	log.Printf("proxy HTTP %s %s (%s) from %s", req.Method, req.URL.Redacted(), route, req.RemoteAddr)
 
 	outReq := req.Clone(req.Context())
 	outReq.RequestURI = ""
 	stripHopByHopHeaders(outReq.Header)
 
+	var bodyCounter *countingReadCloser
+	if outReq.Body != nil && outReq.Body != http.NoBody {
+		bodyCounter = &countingReadCloser{ReadCloser: outReq.Body}
+		outReq.Body = bodyCounter
+	}
+
 	var resp *http.Response
 	if useUpstream {
-		resp, err = r.roundTripUpstream(outReq)
+		var usedProto Protocol
+		resp, usedProto, err = r.roundTripUpstream(outReq)
+		if usedProto != "" {
+			proto = string(usedProto)
+		}
 	} else {
 		resp, err = r.directTransport.RoundTrip(outReq)
 	}
+
+	var tx int64
+	if bodyCounter != nil {
+		tx = bodyCounter.n.Load()
+	}
+
 	if err != nil {
-		log.Printf("proxy HTTP error (%s) for %s: %v", route, req.URL.Redacted(), err)
 		http.Error(w, fmt.Sprintf("%s proxy error: %v", route, err), http.StatusBadGateway)
+		r.logger.Error("proxy request",
+			zap.String("method", req.Method),
+			zap.String("target", target),
+			zap.String("route", route),
+			zap.String("proto", proto),
+			zap.String("rule", rule),
+			zap.Int("status", http.StatusBadGateway),
+			zap.Int64("tx", tx),
+			zap.Int64("rx", 0),
+			zap.Duration("dur", time.Since(start)),
+			zap.String("client", req.RemoteAddr),
+			zap.Error(err),
+		)
 		return
 	}
 	defer resp.Body.Close()
@@ -183,28 +266,59 @@ func (r *Relay) handleHTTP(w http.ResponseWriter, req *http.Request) {
 	stripHopByHopHeaders(w.Header())
 	w.WriteHeader(resp.StatusCode)
 
-	if _, err := io.Copy(w, resp.Body); err != nil {
-		log.Printf("proxy HTTP body copy error for %s: %v", req.URL.Redacted(), err)
+	rx, copyErr := io.Copy(w, resp.Body)
+	if copyErr != nil {
+		r.logger.Warn("proxy request",
+			zap.String("method", req.Method),
+			zap.String("target", target),
+			zap.String("route", route),
+			zap.String("proto", proto),
+			zap.String("rule", rule),
+			zap.Int("status", resp.StatusCode),
+			zap.Int64("tx", tx),
+			zap.Int64("rx", rx),
+			zap.Duration("dur", time.Since(start)),
+			zap.String("client", req.RemoteAddr),
+			zap.Error(copyErr),
+		)
+		return
 	}
+
+	r.logger.Info("proxy request",
+		zap.String("method", req.Method),
+		zap.String("target", target),
+		zap.String("route", route),
+		zap.String("proto", proto),
+		zap.String("rule", rule),
+		zap.Int("status", resp.StatusCode),
+		zap.Int64("tx", tx),
+		zap.Int64("rx", rx),
+		zap.Duration("dur", time.Since(start)),
+		zap.String("client", req.RemoteAddr),
+	)
 }
 
-func (r *Relay) roundTripUpstream(outReq *http.Request) (*http.Response, error) {
+func (r *Relay) roundTripUpstream(outReq *http.Request) (*http.Response, Protocol, error) {
 	switch r.cfg.Protocol {
 	case ProtocolHTTP1:
-		return r.upstreamTransport.RoundTrip(outReq)
+		resp, err := r.upstreamTransport.RoundTrip(outReq)
+		return resp, ProtocolHTTP1, err
 	case ProtocolHTTP2:
-		return r.roundTripH2(outReq)
+		resp, err := r.roundTripH2(outReq)
+		return resp, ProtocolHTTP2, err
 	case ProtocolHTTP3:
-		return r.roundTripH3(outReq)
+		resp, err := r.roundTripH3(outReq)
+		return resp, ProtocolHTTP3, err
 	case ProtocolAuto:
 		if r.cfg.UpstreamURL.Scheme == "http" {
-			return r.upstreamTransport.RoundTrip(outReq)
+			resp, err := r.upstreamTransport.RoundTrip(outReq)
+			return resp, ProtocolHTTP1, err
 		}
 		if cc := r.h2.cachedConn(); cc != nil {
 			r.attachUpstreamAuth(outReq)
 			resp, err := cc.RoundTrip(outReq)
 			if err == nil {
-				return resp, nil
+				return resp, ProtocolHTTP2, nil
 			}
 			r.h2.invalidate(cc)
 		}
@@ -212,30 +326,34 @@ func (r *Relay) roundTripUpstream(outReq *http.Request) (*http.Response, error) 
 		isH1 := r.autoIsH1
 		r.autoMu.Unlock()
 		if isH1 {
-			return r.upstreamTransport.RoundTrip(outReq)
+			resp, err := r.upstreamTransport.RoundTrip(outReq)
+			return resp, ProtocolHTTP1, err
 		}
 
 		// Probe ALPN once to discover h2 vs http/1.1.
 		tlsConn, proto, err := r.dialUpstreamTLS(outReq.Context())
 		if err != nil {
-			return nil, err
+			return nil, ProtocolAuto, err
 		}
 		if proto == "h2" {
 			cc, err := r.h2.setConnFromTLS(tlsConn)
 			if err != nil {
 				_ = tlsConn.Close()
-				return nil, err
+				return nil, ProtocolHTTP2, err
 			}
 			r.attachUpstreamAuth(outReq)
-			return cc.RoundTrip(outReq)
+			resp, err := cc.RoundTrip(outReq)
+			return resp, ProtocolHTTP2, err
 		}
 		_ = tlsConn.Close()
 		r.autoMu.Lock()
 		r.autoIsH1 = true
 		r.autoMu.Unlock()
-		return r.upstreamTransport.RoundTrip(outReq)
+		resp, err := r.upstreamTransport.RoundTrip(outReq)
+		return resp, ProtocolHTTP1, err
 	default:
-		return r.upstreamTransport.RoundTrip(outReq)
+		resp, err := r.upstreamTransport.RoundTrip(outReq)
+		return resp, ProtocolHTTP1, err
 	}
 }
 
@@ -282,32 +400,53 @@ func (r *Relay) roundTripH3(outReq *http.Request) (*http.Response, error) {
 }
 
 func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
+	start := time.Now()
 	target := req.Host
 	if target == "" {
 		target = req.URL.Host
 	}
 	if target == "" {
 		http.Error(w, "CONNECT target host is required", http.StatusBadRequest)
+		r.logger.Warn("proxy request",
+			zap.String("method", http.MethodConnect),
+			zap.String("target", ""),
+			zap.Int("status", http.StatusBadRequest),
+			zap.Duration("dur", time.Since(start)),
+			zap.String("client", req.RemoteAddr),
+			zap.String("error", "CONNECT target host is required"),
+		)
 		return
 	}
 
-	useUpstream, err := r.shouldUseUpstream(target)
+	useUpstream, rule, err := r.resolveRoute(target)
 	if err != nil {
-		log.Printf("proxy CONNECT routing error for %s: %v", target, err)
 		http.Error(w, fmt.Sprintf("proxy routing error: %v", err), http.StatusBadGateway)
+		r.logger.Error("proxy request",
+			zap.String("method", http.MethodConnect),
+			zap.String("target", target),
+			zap.Int("status", http.StatusBadGateway),
+			zap.Duration("dur", time.Since(start)),
+			zap.String("client", req.RemoteAddr),
+			zap.Error(err),
+		)
 		return
 	}
 
 	route := "direct"
+	proto := "direct"
 	if useUpstream {
 		route = "upstream"
+		proto = string(r.cfg.Protocol)
 	}
-	log.Printf("proxy CONNECT %s (%s) from %s", target, route, req.RemoteAddr)
 
 	var remotePeer io.ReadWriteCloser
 	var remoteReader io.Reader
 	if useUpstream {
-		remotePeer, remoteReader, err = r.openUpstreamTunnel(req, target)
+		var usedProto Protocol
+		remotePeer, remoteReader, usedProto, err = r.openUpstreamTunnel(req, target)
+		if usedProto != "" {
+			proto = string(usedProto)
+		}
 	} else {
 		var conn net.Conn
 		conn, err = r.openDirectTunnel(req, target)
@@ -315,8 +454,20 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 		remoteReader = conn
 	}
 	if err != nil {
-		log.Printf("proxy CONNECT error (%s) for %s: %v", route, target, err)
 		http.Error(w, fmt.Sprintf("%s proxy tunnel failed: %v", route, err), http.StatusBadGateway)
+		r.logger.Error("proxy request",
+			zap.String("method", http.MethodConnect),
+			zap.String("target", target),
+			zap.String("route", route),
+			zap.String("proto", proto),
+			zap.String("rule", rule),
+			zap.Int("status", http.StatusBadGateway),
+			zap.Int64("tx", 0),
+			zap.Int64("rx", 0),
+			zap.Duration("dur", time.Since(start)),
+			zap.String("client", req.RemoteAddr),
+			zap.Error(err),
+		)
 		return
 	}
 
@@ -324,6 +475,17 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 	if !ok {
 		_ = remotePeer.Close()
 		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+		r.logger.Error("proxy request",
+			zap.String("method", http.MethodConnect),
+			zap.String("target", target),
+			zap.String("route", route),
+			zap.String("proto", proto),
+			zap.String("rule", rule),
+			zap.Int("status", http.StatusInternalServerError),
+			zap.Duration("dur", time.Since(start)),
+			zap.String("client", req.RemoteAddr),
+			zap.String("error", "hijacking not supported"),
+		)
 		return
 	}
 
@@ -331,6 +493,17 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		_ = remotePeer.Close()
 		http.Error(w, fmt.Sprintf("hijack failed: %v", err), http.StatusInternalServerError)
+		r.logger.Error("proxy request",
+			zap.String("method", http.MethodConnect),
+			zap.String("target", target),
+			zap.String("route", route),
+			zap.String("proto", proto),
+			zap.String("rule", rule),
+			zap.Int("status", http.StatusInternalServerError),
+			zap.Duration("dur", time.Since(start)),
+			zap.String("client", req.RemoteAddr),
+			zap.Error(err),
+		)
 		return
 	}
 
@@ -340,7 +513,29 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		_ = clientConn.Close()
 		_ = remotePeer.Close()
+		r.logger.Warn("proxy request",
+			zap.String("method", http.MethodConnect),
+			zap.String("target", target),
+			zap.String("route", route),
+			zap.String("proto", proto),
+			zap.String("rule", rule),
+			zap.Int("status", http.StatusOK),
+			zap.Duration("dur", time.Since(start)),
+			zap.String("client", req.RemoteAddr),
+			zap.Error(err),
+		)
 		return
+	}
+
+	if r.logger.Core().Enabled(zapcore.DebugLevel) {
+		r.logger.Debug("connect open",
+			zap.String("target", target),
+			zap.String("route", route),
+			zap.String("proto", proto),
+			zap.String("rule", rule),
+			zap.Duration("dial_dur", time.Since(start)),
+			zap.String("client", req.RemoteAddr),
+		)
 	}
 
 	var clientReader io.Reader = clientConn
@@ -348,7 +543,19 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 		clientReader = io.MultiReader(clientRW.Reader, clientConn)
 	}
 
-	relayBidirectional(clientConn, clientReader, remotePeer, remoteReader)
+	tx, rx := relayBidirectional(clientConn, clientReader, remotePeer, remoteReader)
+	r.logger.Info("proxy request",
+		zap.String("method", http.MethodConnect),
+		zap.String("target", target),
+		zap.String("route", route),
+		zap.String("proto", proto),
+		zap.String("rule", rule),
+		zap.Int("status", http.StatusOK),
+		zap.Int64("tx", tx),
+		zap.Int64("rx", rx),
+		zap.Duration("dur", time.Since(start)),
+		zap.String("client", req.RemoteAddr),
+	)
 }
 
 func (r *Relay) openDirectTunnel(req *http.Request, target string) (net.Conn, error) {
@@ -372,24 +579,26 @@ func (r *Relay) dialUpstreamTLS(ctx context.Context) (*tls.Conn, string, error) 
 	return tlsConn, tlsConn.ConnectionState().NegotiatedProtocol, nil
 }
 
-func (r *Relay) openUpstreamTunnel(req *http.Request, target string) (io.ReadWriteCloser, io.Reader, error) {
+func (r *Relay) openUpstreamTunnel(req *http.Request, target string) (io.ReadWriteCloser, io.Reader, Protocol, error) {
 	switch r.cfg.Protocol {
 	case ProtocolHTTP1:
-		return r.openHTTP1UpstreamTunnel(req, target)
+		rwc, rd, err := r.openHTTP1UpstreamTunnel(req, target)
+		return rwc, rd, ProtocolHTTP1, err
 	case ProtocolHTTP2:
 		t, err := r.openH2UpstreamTunnel(req, target)
-		return t, t, err
+		return t, t, ProtocolHTTP2, err
 	case ProtocolHTTP3:
 		t, err := r.openH3UpstreamTunnel(req, target)
-		return t, t, err
+		return t, t, ProtocolHTTP3, err
 	case ProtocolAuto:
 		if r.cfg.UpstreamURL.Scheme == "http" {
-			return r.openHTTP1UpstreamTunnel(req, target)
+			rwc, rd, err := r.openHTTP1UpstreamTunnel(req, target)
+			return rwc, rd, ProtocolHTTP1, err
 		}
 		if cc := r.h2.cachedConn(); cc != nil {
 			t, err := r.openH2TunnelOnConn(req, cc, target)
 			if err == nil {
-				return t, t, nil
+				return t, t, ProtocolHTTP2, nil
 			}
 			r.h2.invalidate(cc)
 		}
@@ -397,28 +606,31 @@ func (r *Relay) openUpstreamTunnel(req *http.Request, target string) (io.ReadWri
 		isH1 := r.autoIsH1
 		r.autoMu.Unlock()
 		if isH1 {
-			return r.openHTTP1UpstreamTunnel(req, target)
+			rwc, rd, err := r.openHTTP1UpstreamTunnel(req, target)
+			return rwc, rd, ProtocolHTTP1, err
 		}
 
 		tlsConn, proto, err := r.dialUpstreamTLS(req.Context())
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, ProtocolAuto, err
 		}
 		if proto == "h2" {
 			cc, err := r.h2.setConnFromTLS(tlsConn)
 			if err != nil {
 				_ = tlsConn.Close()
-				return nil, nil, err
+				return nil, nil, ProtocolHTTP2, err
 			}
 			t, err := r.openH2TunnelOnConn(req, cc, target)
-			return t, t, err
+			return t, t, ProtocolHTTP2, err
 		}
 		r.autoMu.Lock()
 		r.autoIsH1 = true
 		r.autoMu.Unlock()
-		return r.sendHTTP1Connect(tlsConn, target)
+		rwc, rd, err := r.sendHTTP1Connect(tlsConn, target)
+		return rwc, rd, ProtocolHTTP1, err
 	default:
-		return r.openHTTP1UpstreamTunnel(req, target)
+		rwc, rd, err := r.openHTTP1UpstreamTunnel(req, target)
+		return rwc, rd, ProtocolHTTP1, err
 	}
 }
 
@@ -613,13 +825,14 @@ type writeCloser interface {
 	CloseWrite() error
 }
 
-func relayBidirectional(clientPeer io.ReadWriteCloser, clientReader io.Reader, remotePeer io.ReadWriteCloser, remoteReader io.Reader) {
+func relayBidirectional(clientPeer io.ReadWriteCloser, clientReader io.Reader, remotePeer io.ReadWriteCloser, remoteReader io.Reader) (tx, rx int64) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	copySide := func(dst io.ReadWriteCloser, src io.Reader, peer io.ReadWriteCloser) {
+	copySide := func(dst io.ReadWriteCloser, src io.Reader, peer io.ReadWriteCloser, counter *int64) {
 		defer wg.Done()
-		_, err := io.Copy(dst, src)
+		n, err := io.Copy(dst, src)
+		*counter = n
 		if err == nil {
 			if wc, ok := dst.(writeCloser); ok {
 				_ = wc.CloseWrite()
@@ -630,12 +843,13 @@ func relayBidirectional(clientPeer io.ReadWriteCloser, clientReader io.Reader, r
 		_ = peer.Close()
 	}
 
-	go copySide(remotePeer, clientReader, clientPeer)
-	go copySide(clientPeer, remoteReader, remotePeer)
+	go copySide(remotePeer, clientReader, clientPeer, &tx)
+	go copySide(clientPeer, remoteReader, remotePeer, &rx)
 
 	wg.Wait()
 	_ = clientPeer.Close()
 	_ = remotePeer.Close()
+	return tx, rx
 }
 
 var hopByHopHeaders = []string{

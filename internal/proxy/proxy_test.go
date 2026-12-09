@@ -21,6 +21,9 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go/http3"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestParseUpstream(t *testing.T) {
@@ -774,5 +777,177 @@ func TestRelay_H3Upstream(t *testing.T) {
 	resp2.Body.Close()
 	if string(body2) != "hello-over-h3-connect" {
 		t.Fatalf("unexpected CONNECT body: %q", string(body2))
+	}
+}
+
+type detailedMatcherFunc func(string) (bool, string, error)
+
+func (f detailedMatcherFunc) ShouldProxy(host string) (bool, error) {
+	ok, _, err := f(host)
+	return ok, err
+}
+
+func (f detailedMatcherFunc) MatchRoute(host string) (bool, string, error) {
+	return f(host)
+}
+
+func TestDomainMatcher_MatchWithRule(t *testing.T) {
+	m := NewRuleMatcher(
+		[]string{"direct.example.com"},
+		[]string{"custom.example.com"},
+		[]string{"gfw.example.com"},
+		[]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+		[]netip.Prefix{netip.MustParsePrefix("172.16.0.0/12")},
+		[]netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")},
+	)
+
+	cases := []struct {
+		host     string
+		wantOK   bool
+		wantRule string
+	}{
+		{"sub.direct.example.com:443", false, RuleNoProxy},
+		{"api.custom.example.com:443", true, RuleCustom},
+		{"www.gfw.example.com:443", true, RuleGFWList},
+		{"other.example.org:443", false, RuleDefault},
+		{"10.1.2.3:80", false, RuleNoProxy},
+		{"172.16.5.6:443", true, RuleCustom},
+		{"198.51.100.42:443", true, RuleGFWList},
+		{"203.0.113.1:443", false, RuleDefault},
+	}
+
+	for _, tc := range cases {
+		gotOK, gotRule := m.MatchWithRule(tc.host)
+		if gotOK != tc.wantOK || gotRule != tc.wantRule {
+			t.Errorf("MatchWithRule(%q) = (%v, %q), want (%v, %q)", tc.host, gotOK, gotRule, tc.wantOK, tc.wantRule)
+		}
+	}
+}
+
+func TestRelay_StructuredZapAccessLogs(t *testing.T) {
+	_, upstreamURL := startMockHTTPSUpstream(t, "alice", "s3cr3t")
+
+	directTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "direct-ok")
+	}))
+	defer directTarget.Close()
+
+	tlsTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "tls-tunnel-ok")
+	}))
+	defer tlsTarget.Close()
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	logger := zap.New(core)
+
+	cfg, err := ParseUpstream(upstreamURL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay, err := NewRelay(cfg,
+		WithLogger(logger),
+		WithMatcher(detailedMatcherFunc(func(host string) (bool, string, error) {
+			switch extractHost(host) {
+			case "upstream.example":
+				return true, RuleCustom, nil
+			case "127.0.0.1":
+				if strings.HasSuffix(host, ":"+strings.Split(tlsTarget.Listener.Addr().String(), ":")[1]) {
+					return true, RuleGFWList, nil
+				}
+				return false, RuleNoProxy, nil
+			default:
+				return false, RuleDefault, nil
+			}
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+
+	localProxy := httptest.NewServer(relay)
+	defer localProxy.Close()
+	localProxyURL, _ := url.Parse(localProxy.URL)
+
+	tr := &http.Transport{
+		Proxy: http.ProxyURL(localProxyURL),
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true,
+		},
+	}
+	client := &http.Client{Transport: tr}
+
+	// 1. Upstream plain HTTP
+	resp, err := client.Get("http://upstream.example/hello")
+	if err != nil {
+		t.Fatalf("upstream GET failed: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	// 2. Direct plain HTTP
+	respDirect, err := client.Get(directTarget.URL + "/direct")
+	if err != nil {
+		t.Fatalf("direct GET failed: %v", err)
+	}
+	_, _ = io.ReadAll(respDirect.Body)
+	respDirect.Body.Close()
+
+	// 3. Upstream CONNECT tunnel
+	respTLS, err := client.Get(tlsTarget.URL + "/secure")
+	if err != nil {
+		t.Fatalf("CONNECT GET failed: %v", err)
+	}
+	_, _ = io.ReadAll(respTLS.Body)
+	respTLS.Body.Close()
+	tr.CloseIdleConnections()
+
+	// Wait briefly for the CONNECT tunnel goroutine to finish logging.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if logs.FilterMessage("proxy request").Len() >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	openLogs := logs.FilterMessage("connect open").All()
+	if len(openLogs) != 1 {
+		t.Fatalf("expected 1 connect open debug log, got %d", len(openLogs))
+	}
+	if openLogs[0].Level != zapcore.DebugLevel {
+		t.Fatalf("connect open level = %v, want debug", openLogs[0].Level)
+	}
+
+	reqLogs := logs.FilterMessage("proxy request").All()
+	if len(reqLogs) != 3 {
+		t.Fatalf("expected 3 proxy request logs, got %d", len(reqLogs))
+	}
+
+	// Check upstream HTTP log
+	f0 := reqLogs[0].ContextMap()
+	if f0["method"] != "GET" || f0["route"] != "upstream" || f0["proto"] != "h1" || f0["rule"] != RuleCustom || f0["status"] != int64(200) {
+		t.Fatalf("unexpected upstream HTTP log fields: %+v", f0)
+	}
+	if rx, _ := f0["rx"].(int64); rx != int64(len("ok-from-upstream")) {
+		t.Fatalf("upstream HTTP rx = %v, want %d", f0["rx"], len("ok-from-upstream"))
+	}
+
+	// Check direct HTTP log
+	f1 := reqLogs[1].ContextMap()
+	if f1["method"] != "GET" || f1["route"] != "direct" || f1["proto"] != "direct" || f1["rule"] != RuleNoProxy || f1["status"] != int64(200) {
+		t.Fatalf("unexpected direct HTTP log fields: %+v", f1)
+	}
+
+	// Check CONNECT tunnel log
+	f2 := reqLogs[2].ContextMap()
+	if f2["method"] != "CONNECT" || f2["route"] != "upstream" || f2["proto"] != "h1" || f2["rule"] != RuleGFWList || f2["status"] != int64(200) {
+		t.Fatalf("unexpected CONNECT log fields: %+v", f2)
+	}
+	if tx, _ := f2["tx"].(int64); tx <= 0 {
+		t.Fatalf("expected positive CONNECT tx bytes, got %v", f2["tx"])
+	}
+	if rx, _ := f2["rx"].(int64); rx <= 0 {
+		t.Fatalf("expected positive CONNECT rx bytes, got %v", f2["rx"])
 	}
 }
