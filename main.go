@@ -1,22 +1,27 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"errors"
 	"flag"
 	"fmt"
-	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gsmlg-ci/proxy-server/internal/config"
+	"github.com/gsmlg-ci/proxy-server/internal/logging"
 	"github.com/gsmlg-ci/proxy-server/internal/pacgen"
 	"github.com/gsmlg-ci/proxy-server/internal/proxy"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 var (
@@ -32,6 +37,12 @@ var (
 	gfwlistPath      string
 	domainsPath      string
 	noproxyPath      string
+	logOutput        string
+	logFormat        string
+	logLevel         string
+	proxyLogOutput   string
+	proxyLogFormat   string
+	proxyLogLevel    string
 )
 
 const defaultGFWListPath = "gfwlist.txt"
@@ -54,9 +65,12 @@ type runtimeOptions struct {
 	GFWListPath      string
 	DomainsPath      string
 	NoproxyPath      string
+	Log              logging.Options
+	ProxyLog         logging.Options
 }
 
 func defaultRuntimeOptions() runtimeOptions {
+	logDefaults := logging.DefaultOptions()
 	return runtimeOptions{
 		Host:             ":1080",
 		ProxyListen:      ":3128",
@@ -66,7 +80,74 @@ func defaultRuntimeOptions() runtimeOptions {
 		GFWListPath:      defaultGFWListPath,
 		DomainsPath:      defaultDomainsPath,
 		NoproxyPath:      defaultNoproxyPath,
+		Log:              logDefaults,
+		ProxyLog:         logDefaults,
 	}
+}
+
+func applyLogConfig(dst *logging.Options, src config.LogConfig) {
+	if strings.TrimSpace(src.Output) != "" {
+		dst.Output = strings.TrimSpace(src.Output)
+	}
+	if strings.TrimSpace(src.Format) != "" {
+		dst.Format = strings.TrimSpace(src.Format)
+	}
+	if strings.TrimSpace(src.Level) != "" {
+		dst.Level = strings.TrimSpace(src.Level)
+	}
+	if src.MaxSizeMB != nil {
+		dst.MaxSizeMB = *src.MaxSizeMB
+	}
+	if src.MaxBackups != nil {
+		dst.MaxBackups = *src.MaxBackups
+	}
+	if src.MaxAgeDays != nil {
+		dst.MaxAgeDays = *src.MaxAgeDays
+	}
+	if src.Compress != nil {
+		dst.Compress = *src.Compress
+	}
+}
+
+func applyLogEnv(dst *logging.Options, prefix string, lookupEnv func(string) (string, bool)) error {
+	if v, ok := lookupEnv(prefix + "OUTPUT"); ok && strings.TrimSpace(v) != "" {
+		dst.Output = strings.TrimSpace(v)
+	}
+	if v, ok := lookupEnv(prefix + "FORMAT"); ok && strings.TrimSpace(v) != "" {
+		dst.Format = strings.TrimSpace(v)
+	}
+	if v, ok := lookupEnv(prefix + "LEVEL"); ok && strings.TrimSpace(v) != "" {
+		dst.Level = strings.TrimSpace(v)
+	}
+	if v, ok := lookupEnv(prefix + "MAX_SIZE_MB"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid %sMAX_SIZE_MB %q: %w", prefix, v, err)
+		}
+		dst.MaxSizeMB = n
+	}
+	if v, ok := lookupEnv(prefix + "MAX_BACKUPS"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid %sMAX_BACKUPS %q: %w", prefix, v, err)
+		}
+		dst.MaxBackups = n
+	}
+	if v, ok := lookupEnv(prefix + "MAX_AGE_DAYS"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid %sMAX_AGE_DAYS %q: %w", prefix, v, err)
+		}
+		dst.MaxAgeDays = n
+	}
+	if v, ok := lookupEnv(prefix + "COMPRESS"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid %sCOMPRESS %q: %w", prefix, v, err)
+		}
+		dst.Compress = b
+	}
+	return nil
 }
 
 func resolveOptions(
@@ -135,6 +216,7 @@ func resolveOptions(
 		if cfg.Proxy.PACRouting != nil {
 			opts.PACRouting = *cfg.Proxy.PACRouting
 		}
+		applyLogConfig(&opts.Log, cfg.Log)
 	}
 
 	if v, ok := lookupEnv("UPSTREAM_PROXY"); ok && strings.TrimSpace(v) != "" {
@@ -156,6 +238,9 @@ func resolveOptions(
 			return opts, "", fmt.Errorf("invalid PROXY_PAC_ROUTING %q: %w", v, err)
 		}
 		opts.PACRouting = b
+	}
+	if err := applyLogEnv(&opts.Log, "LOG_", lookupEnv); err != nil {
+		return opts, "", err
 	}
 
 	if setFlags["h"] {
@@ -191,12 +276,39 @@ func resolveOptions(
 	if setFlags["n"] {
 		opts.NoproxyPath = cli.NoproxyPath
 	}
+	if setFlags["log"] {
+		opts.Log.Output = cli.Log.Output
+	}
+	if setFlags["log-format"] {
+		opts.Log.Format = cli.Log.Format
+	}
+	if setFlags["log-level"] {
+		opts.Log.Level = cli.Log.Level
+	}
+
+	// Proxy log inherits resolved global [log] settings, then applies optional [proxy.log] overrides.
+	opts.ProxyLog = opts.Log
+	if cfg != nil {
+		applyLogConfig(&opts.ProxyLog, cfg.Proxy.Log)
+	}
+	if err := applyLogEnv(&opts.ProxyLog, "PROXY_LOG_", lookupEnv); err != nil {
+		return opts, "", err
+	}
+	if setFlags["proxy-log"] {
+		opts.ProxyLog.Output = cli.ProxyLog.Output
+	}
+	if setFlags["proxy-log-format"] {
+		opts.ProxyLog.Format = cli.ProxyLog.Format
+	}
+	if setFlags["proxy-log-level"] {
+		opts.ProxyLog.Level = cli.ProxyLog.Level
+	}
 
 	return opts, loadedPath, nil
 }
 
 func init() {
-	flag.StringVar(&configPath, "config", "", "Path to TOML config file (default: $XDG_CONFIG_HOME/pac-server/config.toml or ~/.config/pac-server/config.toml if present).")
+	flag.StringVar(&configPath, "config", "", "Path to TOML config file (default: $XDG_CONFIG_HOME/proxy-server/config.toml or ~/.config/proxy-server/config.toml if present).")
 	flag.StringVar(&host, "h", ":1080", "Set pac server listen address, default is ':1080'.")
 	flag.StringVar(&proxyListen, "l", ":3128", "Set local proxy server listen address, default is ':3128' (active when upstream is set).")
 	flag.StringVar(&upstreamProxy, "u", "", "Set upstream HTTPS/HTTP/H2/H3 proxy URL (e.g. 'https://user:pass@host:443' or 'h3://user:pass@host:443'). Can also be set via UPSTREAM_PROXY.")
@@ -208,6 +320,12 @@ func init() {
 	flag.StringVar(&gfwlistPath, "g", defaultGFWListPath, "Path to gfwlist.txt (base64 or plain text). If missing and default path is used, embedded gfwlist is used.")
 	flag.StringVar(&domainsPath, "d", defaultDomainsPath, "Path to extra domains file (one domain per line). Skipped if file does not exist.")
 	flag.StringVar(&noproxyPath, "n", defaultNoproxyPath, "Path to noproxy domains file (one domain per line). Matched domains always go DIRECT. Skipped if file does not exist.")
+	flag.StringVar(&logOutput, "log", logging.DefaultOutput, "Global log output: stderr, stdout/-, off, file path, or comma-separated targets. Can also be set via LOG_OUTPUT.")
+	flag.StringVar(&logFormat, "log-format", logging.DefaultFormat, "Global log format: console (text) or json. Can also be set via LOG_FORMAT.")
+	flag.StringVar(&logLevel, "log-level", logging.DefaultLevel, "Global log level: debug, info, warn, or error. Can also be set via LOG_LEVEL.")
+	flag.StringVar(&proxyLogOutput, "proxy-log", "", "Override proxy access log output (defaults to global -log). Can also be set via PROXY_LOG_OUTPUT.")
+	flag.StringVar(&proxyLogFormat, "proxy-log-format", "", "Override proxy access log format (defaults to global -log-format). Can also be set via PROXY_LOG_FORMAT.")
+	flag.StringVar(&proxyLogLevel, "proxy-log-level", "", "Override proxy access log level (defaults to global -log-level). Can also be set via PROXY_LOG_LEVEL.")
 }
 
 type pacService struct {
@@ -215,6 +333,7 @@ type pacService struct {
 	gfwlist string
 	domains string
 	noproxy string
+	logger  *zap.Logger
 	mu      sync.RWMutex
 	cached  *cachedPAC
 }
@@ -223,6 +342,13 @@ type cachedPAC struct {
 	key     string
 	body    []byte
 	matcher *proxy.DomainMatcher
+}
+
+func (s *pacService) log() *zap.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return zap.NewNop()
 }
 
 func (s *pacService) ensureLoaded() (*cachedPAC, error) {
@@ -285,11 +411,17 @@ func (s *pacService) loadPAC() ([]byte, error) {
 }
 
 func (s *pacService) ShouldProxy(host string) (bool, error) {
+	useUpstream, _, err := s.MatchRoute(host)
+	return useUpstream, err
+}
+
+func (s *pacService) MatchRoute(host string) (bool, string, error) {
 	entry, err := s.ensureLoaded()
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	return entry.matcher.Match(host), nil
+	useUpstream, rule := entry.matcher.MatchWithRule(host)
+	return useUpstream, rule, nil
 }
 
 func (s *pacService) loadDomains() ([]string, error) {
@@ -428,10 +560,18 @@ func (s *pacService) showHosts() error {
 }
 
 func (s *pacService) handler(w http.ResponseWriter, r *http.Request) {
-	log.Printf("request from %s", r.RemoteAddr)
+	s.log().Info("pac request",
+		zap.String("client", r.RemoteAddr),
+		zap.String("method", r.Method),
+		zap.String("path", r.URL.Path),
+	)
 
 	pac, err := s.loadPAC()
 	if err != nil {
+		s.log().Error("failed to generate PAC",
+			zap.String("client", r.RemoteAddr),
+			zap.Error(err),
+		)
 		http.Error(w, fmt.Sprintf("failed to generate PAC: %v", err), http.StatusInternalServerError)
 		return
 	}
@@ -465,7 +605,7 @@ func (s *pacService) watchDomains(done <-chan struct{}) {
 				if mod := st.ModTime().UnixNano(); mod != prevDomainsMod {
 					prevDomainsMod = mod
 					changed = true
-					log.Printf("domains.txt changed, cache invalidated")
+					s.log().Info("rules file changed, cache invalidated", zap.String("file", s.domains))
 				}
 			}
 
@@ -473,7 +613,7 @@ func (s *pacService) watchDomains(done <-chan struct{}) {
 				if mod := st.ModTime().UnixNano(); mod != prevNoproxyMod {
 					prevNoproxyMod = mod
 					changed = true
-					log.Printf("noproxy.txt changed, cache invalidated")
+					s.log().Info("rules file changed, cache invalidated", zap.String("file", s.noproxy))
 				}
 			}
 
@@ -486,7 +626,7 @@ func (s *pacService) watchDomains(done <-chan struct{}) {
 	}
 }
 
-func main() {
+func run() error {
 	flag.Parse()
 
 	setFlags := make(map[string]bool)
@@ -508,18 +648,19 @@ func main() {
 		GFWListPath:      gfwlistPath,
 		DomainsPath:      domainsPath,
 		NoproxyPath:      noproxyPath,
+		Log: logging.Options{
+			Output: logOutput,
+			Format: logFormat,
+			Level:  logLevel,
+		},
+		ProxyLog: logging.Options{
+			Output: proxyLogOutput,
+			Format: proxyLogFormat,
+			Level:  proxyLogLevel,
+		},
 	}, setFlags, defaultCfgPath, os.LookupEnv)
 	if err != nil {
-		log.Fatalf("configuration error: %v", err)
-	}
-
-	domainsExist := true
-	if _, err := os.Stat(opts.DomainsPath); err != nil && errors.Is(err, os.ErrNotExist) {
-		domainsExist = false
-	}
-	noproxyExist := true
-	if _, err := os.Stat(opts.NoproxyPath); err != nil && errors.Is(err, os.ErrNotExist) {
-		noproxyExist = false
+		return fmt.Errorf("configuration error: %w", err)
 	}
 
 	service := &pacService{
@@ -530,15 +671,36 @@ func main() {
 	}
 
 	if opts.PrintHosts {
-		if err := service.showHosts(); err != nil {
-			log.Fatal(err)
-		}
-		os.Exit(0)
+		return service.showHosts()
 	}
 
+	logMgr := logging.NewManager()
+	defer func() { _ = logMgr.Close() }()
+
+	rootLogger, err := logMgr.Build(opts.Log)
+	if err != nil {
+		return fmt.Errorf("initialize logger: %w", err)
+	}
+	undoStdLog := zap.RedirectStdLog(rootLogger.Named("std"))
+	defer undoStdLog()
+
+	pacLogger := rootLogger.Named("pac")
+	service.logger = pacLogger
+
+	domainsExist := true
+	if _, err := os.Stat(opts.DomainsPath); err != nil && errors.Is(err, os.ErrNotExist) {
+		domainsExist = false
+	}
+	noproxyExist := true
+	if _, err := os.Stat(opts.NoproxyPath); err != nil && errors.Is(err, os.ErrNotExist) {
+		noproxyExist = false
+	}
+
+	pacErrLog, _ := zap.NewStdLogAt(pacLogger, zapcore.WarnLevel)
 	s := &http.Server{
 		Addr:           opts.Host,
 		Handler:        http.HandlerFunc(service.handler),
+		ErrorLog:       pacErrLog,
 		ReadTimeout:    10 * time.Second,
 		WriteTimeout:   10 * time.Second,
 		MaxHeaderBytes: 1 << 20,
@@ -549,65 +711,144 @@ func main() {
 
 	go service.watchDomains(done)
 
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	defer signal.Stop(hupCh)
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-hupCh:
+				if err := logMgr.Rotate(); err != nil {
+					rootLogger.Error("log rotation failed", zap.Error(err))
+				} else {
+					rootLogger.Info("rotated log files on SIGHUP")
+				}
+			}
+		}
+	}()
+
 	if loadedConfigPath != "" {
-		log.Printf("loaded config: %s", loadedConfigPath)
+		rootLogger.Info("loaded config", zap.String("path", loadedConfigPath))
 	}
+	rootLogger.Info("logging initialized",
+		zap.String("output", opts.Log.Output),
+		zap.String("format", opts.Log.Format),
+		zap.String("level", opts.Log.Level),
+	)
 
 	var relayServer *http.Server
 	if strings.TrimSpace(opts.UpstreamProxy) != "" {
 		cfg, err := proxy.ParseUpstreamWithProtocol(opts.UpstreamProxy, opts.UpstreamProtocol, opts.UpstreamInsecure)
 		if err != nil {
-			log.Fatalf("invalid upstream proxy config: %v", err)
+			rootLogger.Error("invalid upstream proxy config", zap.Error(err))
+			return fmt.Errorf("invalid upstream proxy config: %w", err)
 		}
-		var relayOpts []proxy.Option
+
+		var proxyLogger *zap.Logger
+		if opts.ProxyLog == opts.Log {
+			proxyLogger = rootLogger.Named("proxy")
+		} else {
+			built, err := logMgr.Build(opts.ProxyLog)
+			if err != nil {
+				rootLogger.Error("failed to initialize proxy logger", zap.Error(err))
+				return fmt.Errorf("initialize proxy logger: %w", err)
+			}
+			proxyLogger = built.Named("proxy")
+		}
+
+		relayOpts := []proxy.Option{proxy.WithLogger(proxyLogger)}
 		routingMode := "all"
 		if opts.PACRouting {
 			if _, err := service.ensureLoaded(); err != nil {
-				log.Fatalf("failed to load PAC rules for proxy routing: %v", err)
+				rootLogger.Error("failed to load PAC rules for proxy routing", zap.Error(err))
+				return fmt.Errorf("failed to load PAC rules for proxy routing: %w", err)
 			}
 			relayOpts = append(relayOpts, proxy.WithMatcher(service))
 			routingMode = "pac"
 		}
 		relay, err := proxy.NewRelay(cfg, relayOpts...)
 		if err != nil {
-			log.Fatalf("failed to initialize proxy relay: %v", err)
+			rootLogger.Error("failed to initialize proxy relay", zap.Error(err))
+			return fmt.Errorf("failed to initialize proxy relay: %w", err)
 		}
 		defer relay.Close()
 
+		proxyErrLog, _ := zap.NewStdLogAt(proxyLogger, zapcore.WarnLevel)
 		relayServer = &http.Server{
 			Addr:              opts.ProxyListen,
 			Handler:           relay,
+			ErrorLog:          proxyErrLog,
 			ReadHeaderTimeout: 30 * time.Second,
 			MaxHeaderBytes:    1 << 20,
 		}
-		log.Printf("Proxy relay server start at %s -> upstream %s (protocol=%s, mode=%s, insecure=%v)", opts.ProxyListen, cfg.RedactedUpstream(), cfg.Protocol, routingMode, cfg.InsecureTLS)
+		rootLogger.Info("proxy relay server starting",
+			zap.String("listen", opts.ProxyListen),
+			zap.String("upstream", cfg.RedactedUpstream()),
+			zap.String("protocol", string(cfg.Protocol)),
+			zap.String("mode", routingMode),
+			zap.Bool("insecure", cfg.InsecureTLS),
+			zap.String("proxy_log", opts.ProxyLog.Output),
+			zap.String("proxy_log_format", opts.ProxyLog.Format),
+			zap.String("proxy_log_level", opts.ProxyLog.Level),
+		)
 	}
 
-	log.Printf("PAC server start at %s", opts.Host)
-	log.Printf("gfwlist source: %s", opts.GFWListPath)
+	gfwSource := opts.GFWListPath
 	if _, err := os.Stat(opts.GFWListPath); err != nil && errors.Is(err, os.ErrNotExist) && opts.GFWListPath == defaultGFWListPath {
-		log.Printf("gfwlist source file not found, using embedded gfwlist")
+		gfwSource = "embedded"
 	}
-	if domainsExist {
-		log.Printf("domains source: %s (auto-reload enabled)", opts.DomainsPath)
-	} else {
-		log.Printf("domains source: %s (file not found, skipped)", opts.DomainsPath)
-	}
-	if noproxyExist {
-		log.Printf("noproxy source: %s (auto-reload enabled)", opts.NoproxyPath)
-	} else {
-		log.Printf("noproxy source: %s (file not found, skipped)", opts.NoproxyPath)
-	}
+	rootLogger.Info("PAC server starting",
+		zap.String("listen", opts.Host),
+		zap.String("gfwlist", gfwSource),
+		zap.String("domains", opts.DomainsPath),
+		zap.Bool("domains_loaded", domainsExist),
+		zap.String("noproxy", opts.NoproxyPath),
+		zap.Bool("noproxy_loaded", noproxyExist),
+	)
 
 	errCh := make(chan error, 2)
 	go func() {
-		errCh <- fmt.Errorf("PAC server error: %w", s.ListenAndServe())
+		if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("PAC server error: %w", err)
+		}
 	}()
 	if relayServer != nil {
 		go func() {
-			errCh <- fmt.Errorf("proxy relay server error: %w", relayServer.ListenAndServe())
+			if err := relayServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("proxy relay server error: %w", err)
+			}
 		}()
 	}
 
-	log.Fatal(<-errCh)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	select {
+	case sig := <-sigCh:
+		rootLogger.Info("received shutdown signal", zap.String("signal", sig.String()))
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.Shutdown(shutdownCtx); err != nil {
+			rootLogger.Warn("PAC server shutdown error", zap.Error(err))
+		}
+		if relayServer != nil {
+			if err := relayServer.Shutdown(shutdownCtx); err != nil {
+				rootLogger.Warn("proxy relay server shutdown error", zap.Error(err))
+			}
+		}
+		return nil
+	case err := <-errCh:
+		rootLogger.Error("server exited with error", zap.Error(err))
+		return err
+	}
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
 }

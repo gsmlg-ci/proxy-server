@@ -14,7 +14,7 @@ import (
 
 const (
 	// AppName is the subdirectory under XDG config dir.
-	AppName = "pac-server"
+	AppName = "proxy-server"
 	// DefaultFileName is the default config filename.
 	DefaultFileName = "config.toml"
 )
@@ -23,6 +23,18 @@ const (
 type Config struct {
 	PAC   PACConfig   `toml:"pac"`
 	Proxy ProxyConfig `toml:"proxy"`
+	Log   LogConfig   `toml:"log"`
+}
+
+// LogConfig configures structured zap logging and lumberjack file rotation.
+type LogConfig struct {
+	Output     string `toml:"output"`
+	Format     string `toml:"format"`
+	Level      string `toml:"level"`
+	MaxSizeMB  *int   `toml:"max_size_mb"`
+	MaxBackups *int   `toml:"max_backups"`
+	MaxAgeDays *int   `toml:"max_age_days"`
+	Compress   *bool  `toml:"compress"`
 }
 
 // PACConfig configures the PAC HTTP server and domain lists.
@@ -36,17 +48,18 @@ type PACConfig struct {
 
 // ProxyConfig configures the local proxy relay and upstream HTTPS/HTTP proxy.
 type ProxyConfig struct {
-	Listen     string `toml:"listen"`
-	Upstream   string `toml:"upstream"`
-	Protocol   string `toml:"protocol"`
-	Username   string `toml:"username"`
-	Password   string `toml:"password"`
-	Insecure   *bool  `toml:"insecure"`
-	PACRouting *bool  `toml:"pac_routing"`
+	Listen     string    `toml:"listen"`
+	Upstream   string    `toml:"upstream"`
+	Protocol   string    `toml:"protocol"`
+	Username   string    `toml:"username"`
+	Password   string    `toml:"password"`
+	Insecure   *bool     `toml:"insecure"`
+	PACRouting *bool     `toml:"pac_routing"`
+	Log        LogConfig `toml:"log"`
 }
 
 // DefaultPath returns the default XDG config path:
-// $XDG_CONFIG_HOME/pac-server/config.toml or ~/.config/pac-server/config.toml.
+// $XDG_CONFIG_HOME/proxy-server/config.toml or ~/.config/proxy-server/config.toml.
 func DefaultPath() (string, error) {
 	return defaultPath(os.LookupEnv, os.UserHomeDir, os.UserConfigDir)
 }

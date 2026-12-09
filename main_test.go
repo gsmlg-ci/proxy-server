@@ -184,7 +184,7 @@ func TestLoadDomainsFile_NotExist(t *testing.T) {
 
 func TestResolveOptions_ConfigPrecedence(t *testing.T) {
 	dir := t.TempDir()
-	defaultCfg := filepath.Join(dir, "pac-server", "config.toml")
+	defaultCfg := filepath.Join(dir, "proxy-server", "config.toml")
 	if err := os.MkdirAll(filepath.Dir(defaultCfg), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -317,5 +317,115 @@ func TestPACService_ShouldProxy(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("ShouldProxy(%q) = %v, want %v", tc.host, got, tc.want)
 		}
+	}
+
+	ruleChecks := []struct {
+		host     string
+		wantOK   bool
+		wantRule string
+	}{
+		{"custom.example.org:443", true, "custom"},
+		{"direct.dev:443", false, "noproxy"},
+		{"google.com:443", true, "gfwlist"},
+		{"qq.com:443", false, "default"},
+	}
+	for _, tc := range ruleChecks {
+		gotOK, gotRule, err := svc.MatchRoute(tc.host)
+		if err != nil {
+			t.Fatalf("MatchRoute(%q) error: %v", tc.host, err)
+		}
+		if gotOK != tc.wantOK || gotRule != tc.wantRule {
+			t.Errorf("MatchRoute(%q) = (%v, %q), want (%v, %q)", tc.host, gotOK, gotRule, tc.wantOK, tc.wantRule)
+		}
+	}
+}
+
+func TestResolveOptions_LogPrecedenceAndInheritance(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	tomlContent := `
+[log]
+output = "/tmp/server.log"
+format = "json"
+level = "warn"
+max_size_mb = 100
+max_backups = 7
+max_age_days = 30
+compress = true
+
+[proxy.log]
+output = "/tmp/proxy-access.log"
+level = "debug"
+`
+	if err := os.WriteFile(cfgPath, []byte(tomlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	noEnv := func(string) (string, bool) { return "", false }
+	opts, _, err := resolveOptions(defaultRuntimeOptions(), map[string]bool{}, cfgPath, noEnv)
+	if err != nil {
+		t.Fatalf("resolveOptions failed: %v", err)
+	}
+
+	// [log] parsed from TOML
+	if opts.Log.Output != "/tmp/server.log" || opts.Log.Format != "json" || opts.Log.Level != "warn" {
+		t.Fatalf("unexpected opts.Log: %+v", opts.Log)
+	}
+	if opts.Log.MaxSizeMB != 100 || opts.Log.MaxBackups != 7 || opts.Log.MaxAgeDays != 30 || !opts.Log.Compress {
+		t.Fatalf("unexpected opts.Log rotation: %+v", opts.Log)
+	}
+
+	// [proxy.log] overrides output/level and inherits format & rotation from [log]
+	if opts.ProxyLog.Output != "/tmp/proxy-access.log" || opts.ProxyLog.Level != "debug" {
+		t.Fatalf("unexpected opts.ProxyLog overrides: %+v", opts.ProxyLog)
+	}
+	if opts.ProxyLog.Format != "json" || opts.ProxyLog.MaxSizeMB != 100 || opts.ProxyLog.MaxBackups != 7 || opts.ProxyLog.MaxAgeDays != 30 || !opts.ProxyLog.Compress {
+		t.Fatalf("expected opts.ProxyLog to inherit format and rotation from [log], got %+v", opts.ProxyLog)
+	}
+
+	// Env vars override TOML, CLI flags override both.
+	env := func(k string) (string, bool) {
+		switch k {
+		case "LOG_FORMAT":
+			return "console", true
+		case "LOG_COMPRESS":
+			return "false", true
+		case "PROXY_LOG_OUTPUT":
+			return "stdout", true
+		case "PROXY_LOG_MAX_SIZE_MB":
+			return "25", true
+		default:
+			return "", false
+		}
+	}
+	cli := defaultRuntimeOptions()
+	cli.Log.Output = "stderr"
+	cli.ProxyLog.Format = "json"
+	cli.ProxyLog.Level = "error"
+	opts, _, err = resolveOptions(
+		cli,
+		map[string]bool{"log": true, "proxy-log-format": true, "proxy-log-level": true},
+		cfgPath,
+		env,
+	)
+	if err != nil {
+		t.Fatalf("resolveOptions with env/CLI failed: %v", err)
+	}
+	if opts.Log.Output != "stderr" || opts.Log.Format != "console" || opts.Log.Compress {
+		t.Fatalf("unexpected global log override result: %+v", opts.Log)
+	}
+	if opts.ProxyLog.Output != "stdout" || opts.ProxyLog.Format != "json" || opts.ProxyLog.Level != "error" || opts.ProxyLog.MaxSizeMB != 25 || opts.ProxyLog.Compress {
+		t.Fatalf("unexpected proxy log override result: %+v", opts.ProxyLog)
+	}
+
+	// Invalid numeric env var returns error
+	badEnv := func(k string) (string, bool) {
+		if k == "PROXY_LOG_MAX_SIZE_MB" {
+			return "not-a-number", true
+		}
+		return "", false
+	}
+	if _, _, err := resolveOptions(defaultRuntimeOptions(), map[string]bool{}, cfgPath, badEnv); err == nil {
+		t.Fatal("expected error for invalid PROXY_LOG_MAX_SIZE_MB")
 	}
 }
