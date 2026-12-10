@@ -1,50 +1,41 @@
 # proxy-server
 
-[![Build](https://github.com/gsmlg-ci/proxy-server/actions/workflows/release.yml/badge.svg)](https://github.com/gsmlg-ci/proxy-server/actions/workflows/release.yml)
+[![Build](https://github.com/gsmlg-ci/proxy-server/actions/workflows/build.yml/badge.svg)](https://github.com/gsmlg-ci/proxy-server/actions/workflows/build.yml)
 
-A PAC (Proxy Auto-Configuration) server and passwordless HTTP/HTTPS proxy relay written in Go. It embeds `gfwlist.txt` into the binary, generates PAC rules at runtime with optional external overrides, and routes PAC-matched traffic to an authenticated upstream HTTPS/HTTP proxy while sending other traffic direct.
+`proxy-server` serves a Proxy Auto-Configuration (PAC) file at `http://127.0.0.1:1080/` by default. Clients use the PAC to choose between a proxy and a direct connection. The server generates the file from gfwlist and optional local rules.
 
-Docker image published to:
-- `docker.io/gsmlg/proxy-server`
-- `ghcr.io/gsmlg-dev/proxy-server`
+Setting an upstream URL also starts a local HTTP proxy on port 3128. It forwards HTTP requests and tunnels HTTPS with `CONNECT`. The relay can authenticate to the upstream on behalf of its clients and uses the same routing rules by default.
 
 ## Usage
 
+For a PAC-only setup, point `-s` at an existing proxy reachable from the **client**, such as `PROXY 127.0.0.1:3128` or `SOCKS5 proxy.example.com:1080`. This Docker example assumes an HTTP proxy listens on port 3128 of the client machine.
+
 ```bash
-# From Docker Hub
-docker pull gsmlg/proxy-server:latest
+docker run -d -p 127.0.0.1:1080:1080 gsmlg/proxy-server:latest -s "PROXY 127.0.0.1:3128"
+curl --noproxy '*' --retry 5 --retry-connrefused -fsS http://127.0.0.1:1080/ | sed -n '1p'
+```
 
-# From GitHub Container Registry
-docker pull ghcr.io/gsmlg-dev/proxy-server:latest
+Set the client's automatic proxy configuration URL to `http://127.0.0.1:1080/`. For clients on another machine, publish the intended host interface and use addresses they can reach for both the PAC URL and the proxy advertised by `-s`.
 
-# Run with default settings (listens on :1080, proxy PROXY 127.0.0.1:3128)
-docker run -d -p 1080:1080 gsmlg/proxy-server:latest
+To run the relay as well, use this command in place of the PAC-only example. Substitute your upstream URL and credentials. Both published ports are bound to loopback for local clients.
 
-# Run with custom proxy
-docker run -d -p 1080:1080 gsmlg/proxy-server:latest -s "SOCKS5 127.0.0.1:1080" -h ":1080"
-
-# Run with custom domain lists
-docker run -d -p 1080:1080 \
-  -v $(pwd)/domains.txt:/data/domains.txt:ro \
-  -v $(pwd)/noproxy.txt:/data/noproxy.txt:ro \
-  gsmlg/proxy-server:latest -d /data/domains.txt -n /data/noproxy.txt
-
-# Run as both PAC server (:1080) and passwordless HTTP/HTTPS proxy relay (:3128)
-# PAC-matched domains are forwarded to the authenticated upstream HTTPS proxy; all others go direct
-docker run -d -p 1080:1080 -p 3128:3128 \
+```bash
+docker run -d -p 127.0.0.1:1080:1080 -p 127.0.0.1:3128:3128 \
   -e UPSTREAM_PROXY="https://username:password@upstream.example.com:443" \
-  gsmlg/proxy-server:latest -h ":1080" -l ":3128" -s "PROXY 127.0.0.1:3128"
+  gsmlg/proxy-server:latest
+```
 
-# Run with TOML config file
-proxy-server --config /path/to/config.toml
+To serve custom rules, place `domains.txt`, `noproxy.txt`, or both in a local `rules/` directory and mount it into the container.
 
-# Or place the config at $XDG_CONFIG_HOME/proxy-server/config.toml (default: ~/.config/proxy-server/config.toml)
-proxy-server
+```bash
+docker run -d -p 127.0.0.1:1080:1080 \
+  -v "$PWD/rules:/data:ro" \
+  gsmlg/proxy-server:latest -d /data/domains.txt -n /data/noproxy.txt
 ```
 
 ### TOML Configuration
 
-See [`config.toml.example`](config.toml.example) for a full example:
+Run `proxy-server --config /path/to/config.toml` to select a file. With no flag, the server looks in `$XDG_CONFIG_HOME/proxy-server/config.toml`, falling back to `~/.config/proxy-server/config.toml` when `XDG_CONFIG_HOME` is unset. Relative rule paths resolve from the process working directory. The repository includes a [complete example](config.toml.example).
 
 ```toml
 [pac]
@@ -79,24 +70,26 @@ pac_routing = true
 # level = "info"
 ```
 
-Precedence order (lowest to highest): built-in defaults < TOML config < environment variables (`UPSTREAM_PROXY`, `UPSTREAM_PROTOCOL`, `UPSTREAM_INSECURE`, `PROXY_PAC_ROUTING`, `LOG_*`, `PROXY_LOG_*`) < explicit CLI flags.
+Explicit CLI flags override environment variables, which override TOML values and then built-in defaults. Proxy access logs inherit the resolved global log settings before applying their own TOML, environment, and CLI overrides.
 
 ### CLI Flags
+
+Use `proxy-server -help` for the full flag listing.
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--config` | `$XDG_CONFIG_HOME/proxy-server/config.toml` (`~/.config/proxy-server/config.toml`) | Path to TOML config file (skipped silently if default path does not exist) |
 | `-h` | `:1080` | PAC server listen address |
 | `-l` | `:3128` | Local HTTP/HTTPS proxy listen address (started when upstream is configured) |
-| `-u` | `$UPSTREAM_PROXY` | Upstream proxy URL (`https://`, `http://`, `h2://`, or `h3://`, e.g. `https://user:pass@host:443`) |
+| `-u` | unset (`$UPSTREAM_PROXY`) | Upstream proxy URL (`https://`, `http://`, `h2://`, or `h3://`, e.g. `https://user:pass@host:443`) |
 | `-proto` | `auto` (`$UPSTREAM_PROTOCOL`) | Upstream protocol: `auto` (`h2`/`h1` ALPN), `h1`, `h2`, or `h3` |
-| `-k` | `$UPSTREAM_INSECURE` | Skip TLS certificate verification for upstream HTTPS proxy (`false` by default) |
-| `-r` | `true` (`$PROXY_PAC_ROUTING`) | Route only PAC-matched domains via upstream; send unmatched/`noproxy` traffic direct |
-| `-s` | `PROXY 127.0.0.1:3128` | Proxy server address |
+| `-k` | `false` (`$UPSTREAM_INSECURE`) | Skip TLS certificate verification for the upstream proxy |
+| `-r` | `true` (`$PROXY_PAC_ROUTING`) | Apply PAC rules to relay traffic. With `-r=false`, forward every request received by the relay upstream, including `noproxy` matches. |
+| `-s` | `PROXY 127.0.0.1:3128` | Proxy directive returned to PAC clients for matching destinations |
 | `-g` | `gfwlist.txt` | Path to gfwlist source file (base64 or plain text). Falls back to embedded list when default file is missing |
-| `-d` | `domains.txt` | Path to extra proxy domains file (one domain per line). Skipped if file does not exist |
-| `-n` | `noproxy.txt` | Path to noproxy domains file (one domain per line). Matched domains always go DIRECT. Skipped if file does not exist |
-| `-p` | `false` | Print parsed hosts and exit |
+| `-d` | `domains.txt` | Optional file of additional proxy rules, one per line |
+| `-n` | `noproxy.txt` | Optional file of rules that take priority and select `DIRECT` during PAC routing |
+| `-p` | `false` | Print parsed rules and exit |
 | `-log` | `stdio` (`$LOG_OUTPUT`) | Global zap log output: `stdio` (`debug`/`info` -> `stdout`, `warn`/`error` -> `stderr`), `stderr`, `stdout`/`-`, `off`, file path, or comma-separated targets (files auto-rotate with lumberjack) |
 | `-log-format` | auto (`console` for stdio, `json` for files; `$LOG_FORMAT`) | Global log format: `console` (Squid-style) or `json` |
 | `-log-level` | `info` (`$LOG_LEVEL`) | Global log level: `debug`, `info`, `warn`, or `error` |
@@ -116,65 +109,18 @@ All server, PAC, and proxy relay logs use structured [`go.uber.org/zap`](https:/
 
 ### Upstream Protocols (`h1` / `h2` / `h3`)
 
-When connecting to an HTTPS upstream proxy, `proxy-server` supports HTTP/1.1 (`h1`), HTTP/2 (`h2`), and HTTP/3 over QUIC (`h3`):
+| Upstream URL | Transport |
+| --- | --- |
+| `http://` | HTTP/1.1 over TCP |
+| `https://` | `auto` negotiates HTTP/2 or HTTP/1.1 over TLS. Use `-proto` to select `h1`, `h2`, or `h3` explicitly. |
+| `h2://` | HTTP/2 over TLS, with requests and CONNECT tunnels multiplexed on a shared connection |
+| `h3://` | HTTP/3 over QUIC. The upstream must accept UDP on the configured port. |
 
-- **`auto` (default)**: Negotiates `h2` or `http/1.1` over TCP TLS ALPN. It does **not** automatically switch to `h3` (UDP/QUIC).
-- **`h2`**: Multiplexes HTTP requests and `CONNECT` tunnels over a single TLS HTTP/2 connection (`NextProtos: ["h2"]`).
-- **`h3`**: Multiplexes HTTP requests and `CONNECT` tunnels over QUIC/HTTP3 (UDP). Must be enabled explicitly.
-
-#### How to configure `h3`
-
-Choose any of the following methods:
-
-1. **TOML config file** (`~/.config/proxy-server/config.toml` or `--config`):
-
-   ```toml
-   [proxy]
-   listen = ":3128"
-   upstream = "https://upstream.example.com:443"
-   protocol = "h3"
-   username = "your-username"
-   password = "your-password"
-   ```
-
-   Or specify the `h3://` scheme directly in `upstream`:
-
-   ```toml
-   [proxy]
-   listen = ":3128"
-   upstream = "h3://upstream.example.com:443"
-   username = "your-username"
-   password = "your-password"
-   ```
-
-2. **CLI flags**:
-
-   ```bash
-   proxy-server -u "h3://user:pass@upstream.example.com:443"
-   # or
-   proxy-server -u "https://user:pass@upstream.example.com:443" -proto h3
-   ```
-
-3. **Environment variables** (e.g. Docker):
-
-   ```bash
-   docker run -d -p 1080:1080 -p 3128:3128 \
-     -e UPSTREAM_PROXY="https://user:pass@upstream.example.com:443" \
-     -e UPSTREAM_PROTOCOL="h3" \
-     gsmlg/proxy-server:latest -h ":1080" -l ":3128" -s "PROXY 127.0.0.1:3128"
-   ```
-
-> **Notes for `h3`:**
-> - Ensure your upstream proxy server listens for **HTTP/3 over UDP/QUIC** on the same port and that firewalls/security groups allow **UDP** traffic on that port.
-> - On startup, check the log line for `protocol=h3` to confirm HTTP/3 is active.
-> - On macOS with `launchctl`, restart after editing `config.toml`:
->   ```bash
->   launchctl kickstart -k gui/$(id -u)/com.gsmlg.proxy-server
->   ```
+For example, run `proxy-server -u "h3://user:pass@upstream.example.com:443"`. With an `https://` URL, use `protocol = "h3"` in the TOML `[proxy]` section or set `UPSTREAM_PROTOCOL=h3`. The startup log shows the configured protocol. To verify an actual HTTP/3 connection, check a successful upstream request in the proxy access log for `proto=h3`.
 
 ### Domain Files
 
-Both `domains.txt` and `noproxy.txt` use the same format — one domain per line:
+Both `domains.txt` and `noproxy.txt` take one rule per line.
 
 ```
 example.com
@@ -182,7 +128,7 @@ sub.example.org
 ```
 
 - `example.com` matches `example.com` and all subdomains (e.g. `www.example.com`)
-- Lines starting with `!` or `[` are treated as comments and ignored
+- Lines starting with `#`, `!`, or `[` are treated as comments and ignored
 
 #### TLD, IP & CIDR Matching
 
@@ -198,11 +144,15 @@ fd00::/8
 ```
 
 - `.ai` matches **all** `.ai` domains (e.g. `x.ai`, `foo.bar.ai`)
-- `10.0.0.0/8` / `192.168.0.0/16` / `fd00::/8` match matching IP literals in both the generated PAC and the local proxy router
+- CIDRs match requests to IP literals. Domain names are matched by suffix without resolving them to IPs.
+
+When using IPv6 address or CIDR rules in the generated PAC, include at least one IPv4 address or CIDR rule in either custom file. With IPv6 rules alone, the PAC raises `ReferenceError: ip4 is not defined` during lookup. The relay's Go matcher handles IPv6 rules independently.
 
 #### Evaluation Order
 
-1. **noproxy.txt** is checked first — matched domains always return `DIRECT`
+The PAC and the relay's default routing mode use this order.
+
+1. **noproxy.txt** is checked first — matched domains return `DIRECT`
 2. **domains.txt** (custom proxy domains) is checked next
 3. **gfwlist** domains are checked last
 4. Everything else returns `DIRECT`
@@ -211,9 +161,12 @@ Both `domains.txt` and `noproxy.txt` support **auto-reload** — changes are pic
 
 ## Build
 
+From the repository root, use Go 1.26.0 or later and Make. A normal build uses the checked-in `gfwlist.txt`.
+
 ```bash
-# Download latest gfwlist.txt and build binary
-make download && make build
+go test -race ./...
+make build
+./proxy-server -help
 
 # Install proxy-server binary to ~/.local/bin/proxy-server
 make install
@@ -222,124 +175,53 @@ make install
 docker build -t gsmlg/proxy-server .
 ```
 
-> **Note:** `gfwlist.pac` is generated from upstream gfwlist — do not hand-edit it.
-> Run `make update-gfwlist` to regenerate.
+`make update-gfwlist` downloads a fresh `gfwlist.txt`. Rebuild to embed the updated list. The server reads `gfwlist.txt` at runtime when present and uses its embedded copy when the default file is missing. It generates the served PAC independently of the checked-in `gfwlist.pac`.
+
+To generate a standalone PAC file from the local list, specify the proxy that its clients should use.
+
+```bash
+go run ./cmd/gfwlist2pac -in gfwlist.txt -out proxy.pac -s "PROXY 127.0.0.1:3128"
+```
 
 ## macOS Setup (`launchctl`)
 
-### 1. Install binary
+### Install and configure the LaunchAgent
 
-```bash
-make install
-# Installs to ~/.local/bin/proxy-server
-```
-
-### 2. Create config file
-
-Create `~/.config/proxy-server/config.toml` (with `chmod 600` to protect upstream credentials):
-
-```bash
-mkdir -p ~/.config/proxy-server ~/.local/state/proxy-server
-cp config.toml.example ~/.config/proxy-server/config.toml
-chmod 600 ~/.config/proxy-server/config.toml
-```
-
-Edit `~/.config/proxy-server/config.toml` with your upstream HTTPS proxy and credentials:
-
-```toml
-[pac]
-listen = ":1080"
-proxy = "PROXY 127.0.0.1:3128"
-gfwlist = "gfwlist.txt"
-domains = "domains.txt"
-noproxy = "noproxy.txt"
-
-[proxy]
-listen = ":3128"
-upstream = "https://upstream.example.com:443"
-username = "your-username"
-password = "your-password"
-insecure = false
-```
-
-Optional custom domain rules can also be placed in `~/.config/proxy-server/domains.txt` and `~/.config/proxy-server/noproxy.txt` (auto-reloaded without restarting).
-
-### 3. Create LaunchAgent plist
-
-You can generate and validate both `config.toml` (if missing) and `~/Library/LaunchAgents/com.gsmlg.proxy-server.plist` from [`com.gsmlg.proxy-server.plist.example`](com.gsmlg.proxy-server.plist.example) with:
+From the repository root, run the install target.
 
 ```bash
 make install-launchd
 ```
 
-Or create `~/Library/LaunchAgents/com.gsmlg.proxy-server.plist` manually (replace `<USER>` with your macOS username):
+It installs the binary in `~/.local/bin/`, copies the example config with mode `0600` if the config is missing, and writes and validates the LaunchAgent plist. [Plist template](com.gsmlg.proxy-server.plist.example)
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.gsmlg.proxy-server</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>HOME</key>
-    <string>/Users/<USER></string>
-    <key>XDG_CONFIG_HOME</key>
-    <string>/Users/<USER>/.config</string>
-  </dict>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/Users/<USER>/.local/bin/proxy-server</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>WorkingDirectory</key>
-  <string>/Users/<USER>/.config/proxy-server</string>
-  <key>StandardOutPath</key>
-  <string>/Users/<USER>/.local/state/proxy-server/proxy-server.out.log</string>
-  <key>StandardErrorPath</key>
-  <string>/Users/<USER>/.local/state/proxy-server/proxy-server.err.log</string>
-</dict>
-</plist>
-```
+Before loading the service, edit `~/.config/proxy-server/config.toml`. Replace the example upstream and credentials to enable the relay, or omit `upstream`, `username`, and `password` for PAC-only operation. The LaunchAgent uses this directory as its working directory, so the default `domains.txt` and `noproxy.txt` paths point here.
 
-### 4. Manage with `launchctl`
+### Manage with `launchctl`
 
 ```bash
-# Validate plist
-plutil -lint ~/Library/LaunchAgents/com.gsmlg.proxy-server.plist
-
-# Load and start service
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gsmlg.proxy-server.plist
+# Load and start the service for the current user
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.gsmlg.proxy-server.plist
 
 # Restart after editing config.toml
-launchctl kickstart -k gui/$(id -u)/com.gsmlg.proxy-server
+launchctl kickstart -k "gui/$(id -u)/com.gsmlg.proxy-server"
 
-# Check status and logs
-launchctl print gui/$(id -u)/com.gsmlg.proxy-server
-tail -f ~/.local/state/proxy-server/proxy-server.err.log
+# Inspect the service and its default stdio logs
+launchctl print "gui/$(id -u)/com.gsmlg.proxy-server"
+tail -f ~/.local/state/proxy-server/proxy-server.{out,err}.log
 
-# Stop and unload service
-launchctl bootout gui/$(id -u)/com.gsmlg.proxy-server
+# Stop and unload the service
+launchctl bootout "gui/$(id -u)/com.gsmlg.proxy-server"
 ```
 
-### 5. Configure macOS System Proxy
+### Configure macOS System Proxy
 
 - **PAC mode** (recommended): System Settings -> Network -> Proxies -> **Automatic Proxy Configuration**, set URL to `http://127.0.0.1:1080/`
-- **Global HTTP/HTTPS proxy mode**: set Web Proxy (HTTP) and Secure Web Proxy (HTTPS) to `127.0.0.1:3128` (no authentication required locally)
+- **Manual HTTP/HTTPS proxy.** With the relay enabled, set Web Proxy (HTTP) and Secure Web Proxy (HTTPS) to `127.0.0.1:3128`. Clients connect without authentication. The relay applies PAC routing unless you set `-r=false`.
 
 ## Release Artifacts
 
-Pushing to `main` (auto-versioned as `v0.1.<run_number>`) or pushing a `v*` tag (for example `v1.2.3`) triggers the release workflow that:
-- builds and uploads binaries for:
-  - macOS Intel (`darwin/amd64`)
-  - macOS Apple Silicon (`darwin/arm64`)
-  - Linux x86_64 (`linux/amd64`)
-  - Linux ARM64 (`linux/arm64`)
-  - FreeBSD x86_64 (`freebsd/amd64`)
-- publishes multi-arch Docker images (`linux/amd64`, `linux/arm64`) to:
-  - `docker.io/gsmlg/proxy-server:<tag>` and `:latest`
-  - `ghcr.io/gsmlg-dev/proxy-server:<tag>` and `:latest`
+Pushes to `main` produce `v0.1.<run_number>` releases. A `v*` tag supplies its own version, and manual runs accept an optional version. [Release workflow](.github/workflows/release.yml)
+
+- **Binaries.** Release archives cover macOS and Linux on amd64 and arm64, plus FreeBSD on amd64. Each includes the binary, README, license, and example TOML. Use the accompanying `checksums.txt` to verify a download. [GitHub Releases](https://github.com/gsmlg-ci/proxy-server/releases)
+- **Containers.** The workflow publishes Linux amd64 and arm64 images to `docker.io/gsmlg/proxy-server` and `ghcr.io/gsmlg-dev/proxy-server` with the release version and `latest` tags.
