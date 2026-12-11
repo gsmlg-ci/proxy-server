@@ -2,12 +2,14 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -949,5 +951,315 @@ func TestRelay_StructuredZapAccessLogs(t *testing.T) {
 	}
 	if rx, _ := f2["rx"].(int64); rx <= 0 {
 		t.Fatalf("expected positive CONNECT rx bytes, got %v", f2["rx"])
+	}
+}
+
+func TestRelay_HTTP1ConnectChunkedResponseDoesNotHang(t *testing.T) {
+	// Target echo TCP server behind the CONNECT tunnel.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	// Mock Caddy-like HTTP/1.1 TLS upstream proxy that includes
+	// "Transfer-Encoding: chunked" on its 200 OK CONNECT response.
+	cert := generateSelfSignedCert(t)
+	upLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upLn.Close()
+
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil || req.Method != http.MethodConnect {
+					return
+				}
+				target, err := net.Dial("tcp", req.Host)
+				if err != nil {
+					_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+					return
+				}
+				// Replicate Caddy forward_proxy HTTP/1.1 CONNECT response header.
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+				var cr io.Reader = conn
+				if br.Buffered() > 0 {
+					cr = io.MultiReader(br, conn)
+				}
+				relayBidirectional(conn, cr, target, target)
+			}(c)
+		}
+	}()
+
+	cfg, err := ParseUpstreamWithProtocol("https://"+upLn.Addr().String(), "h1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay, err := NewRelay(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+
+	localProxy := httptest.NewServer(relay)
+	defer localProxy.Close()
+
+	proxyAddr := strings.TrimPrefix(localProxy.URL, "http://")
+	conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	_, err = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", echoLn.Addr().String(), echoLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("CONNECT failed or hung: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+	}
+
+	if _, err := io.WriteString(conn, "ping-through-chunked-connect\n"); err != nil {
+		t.Fatal(err)
+	}
+	line, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read echo failed: %v", err)
+	}
+	if line != "ping-through-chunked-connect\n" {
+		t.Fatalf("echo = %q, want ping-through-chunked-connect\\n", line)
+	}
+}
+
+func TestRelay_H2StreamErrorAndConcurrentColdStartDoNotKillTunnels(t *testing.T) {
+	upstreamURL := startMockH2Upstream(t, "alice", "s3cr3t")
+
+	// Echo server for long-lived tunnel verification.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	// Closed port to force upstream 502 on CONNECT.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	cfg, err := ParseUpstreamWithProtocol(upstreamURL, "auto", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay, err := NewRelay(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+
+	localProxy := httptest.NewServer(relay)
+	defer localProxy.Close()
+	defer localProxy.CloseClientConnections()
+	proxyAddr := strings.TrimPrefix(localProxy.URL, "http://")
+
+	openConnect := func(target string) (net.Conn, *bufio.Reader, int, error) {
+		c, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
+			_ = c.Close()
+			return nil, nil, 0, err
+		}
+		br := bufio.NewReader(c)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			_ = c.Close()
+			return nil, nil, 0, err
+		}
+		return c, br, resp.StatusCode, nil
+	}
+
+	// 1. Concurrent cold-start burst on ProtocolAuto must not kill sibling tunnels.
+	const burst = 10
+	type openTunnel struct {
+		c  net.Conn
+		br *bufio.Reader
+	}
+	tunnels := make([]openTunnel, burst)
+	var wg sync.WaitGroup
+	errCh := make(chan error, burst)
+	for i := range burst {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c, br, status, err := openConnect(echoLn.Addr().String())
+			if err != nil {
+				errCh <- fmt.Errorf("tunnel %d open: %w", idx, err)
+				return
+			}
+			if status != http.StatusOK {
+				_ = c.Close()
+				errCh <- fmt.Errorf("tunnel %d status = %d", idx, status)
+				return
+			}
+			msg := fmt.Sprintf("hello-%d\n", idx)
+			if _, err := io.WriteString(c, msg); err != nil {
+				_ = c.Close()
+				errCh <- fmt.Errorf("tunnel %d write: %w", idx, err)
+				return
+			}
+			got, err := br.ReadString('\n')
+			if err != nil || got != msg {
+				_ = c.Close()
+				errCh <- fmt.Errorf("tunnel %d echo = %q err=%v", idx, got, err)
+				return
+			}
+			tunnels[idx] = openTunnel{c: c, br: br}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	defer func() {
+		for _, tun := range tunnels {
+			if tun.c != nil {
+				_ = tun.c.Close()
+			}
+		}
+	}()
+	for err := range errCh {
+		t.Fatalf("concurrent cold-start H2 tunnel failed: %v", err)
+	}
+
+	// 2. Trigger an upstream 502 CONNECT error on a separate stream.
+	cFail, _, status, err := openConnect(deadAddr)
+	if err != nil {
+		t.Fatalf("dead target CONNECT transport err: %v", err)
+	}
+	_ = cFail.Close()
+	if status != http.StatusBadGateway {
+		t.Fatalf("dead target status = %d, want 502", status)
+	}
+
+	// 3. Trigger a client-canceled CONNECT request.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodConnect, "http://"+echoLn.Addr().String(), nil).WithContext(cancelCtx)
+	req.Host = echoLn.Addr().String()
+	rec := httptest.NewRecorder()
+	relay.ServeHTTP(rec, req)
+
+	// 4. All previously opened tunnels MUST STILL BE ALIVE and passing traffic.
+	for i, tun := range tunnels {
+		msg := fmt.Sprintf("still-alive-%d\n", i)
+		if _, err := io.WriteString(tun.c, msg); err != nil {
+			t.Fatalf("tunnel %d killed after sibling error (write): %v", i, err)
+		}
+		got, err := tun.br.ReadString('\n')
+		if err != nil || got != msg {
+			t.Fatalf("tunnel %d killed after sibling error (read): got=%q err=%v", i, got, err)
+		}
+	}
+}
+
+func TestDialRace_BypassesDeadIPAndClosesLosingConns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	deadCanceled := make(chan struct{}, 1)
+	slowClosed := make(chan struct{}, 1)
+
+	start := time.Now()
+	conn, err := dialRace(ctx, []string{"dead-ip:23128", "fast-ip:23128", "slow-ip:23128"}, func(c context.Context, addr string) (net.Conn, error) {
+		switch addr {
+		case "dead-ip:23128":
+			<-c.Done()
+			deadCanceled <- struct{}{}
+			return nil, c.Err()
+		case "fast-ip:23128":
+			time.Sleep(10 * time.Millisecond)
+			a, b := net.Pipe()
+			_ = b.Close()
+			return a, nil
+		case "slow-ip:23128":
+			time.Sleep(60 * time.Millisecond)
+			a, b := net.Pipe()
+			go func() {
+				buf := make([]byte, 1)
+				_, _ = b.Read(buf)
+				slowClosed <- struct{}{}
+				_ = b.Close()
+			}()
+			return a, nil
+		default:
+			return nil, fmt.Errorf("unexpected addr %s", addr)
+		}
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("dialRace failed: %v", err)
+	}
+	defer conn.Close()
+
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("dialRace took too long (%v); dead IP was not bypassed", elapsed)
+	}
+
+	select {
+	case <-deadCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected dead-ip dial context to be canceled after fast-ip won")
+	}
+
+	select {
+	case <-slowClosed:
+	case <-time.After(time.Second):
+		t.Fatal("expected losing slow-ip connection to be closed cleanly")
 	}
 }
