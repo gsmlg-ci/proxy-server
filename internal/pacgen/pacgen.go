@@ -206,6 +206,10 @@ func GeneratePACWithRules(noProxy, custom, gfwlist RuleSet, proxy string) string
 		writeCIDRv6Array(&b, "noProxyCIDRv6", noProxyV6)
 		writeCIDRv6Array(&b, "customCIDRv6", customV6)
 		writeCIDRv6Array(&b, "gfwCIDRv6", gfwV6)
+		if !hasV4 {
+			// parseIPv6 decodes embedded IPv4 suffixes with parseIPv4.
+			writeIPv4Helpers(&b)
+		}
 		writeIPv6Helpers(&b)
 	}
 
@@ -218,7 +222,11 @@ func GeneratePACWithRules(noProxy, custom, gfwlist RuleSet, proxy string) string
 		b.WriteString("    var ip4 = parseIPv4(h);\n")
 	}
 	if hasV6 {
-		b.WriteString("    var ip6 = (ip4 < 0) ? parseIPv6(h) : null;\n")
+		if hasV4 {
+			b.WriteString("    var ip6 = (ip4 < 0) ? parseIPv6(h) : null;\n")
+		} else {
+			b.WriteString("    var ip6 = parseIPv6(h);\n")
+		}
 	}
 
 	if len(noProxyV4) > 0 {
