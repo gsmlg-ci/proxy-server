@@ -1,8 +1,11 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -427,5 +430,70 @@ level = "debug"
 	}
 	if _, _, err := resolveOptions(defaultRuntimeOptions(), map[string]bool{}, cfgPath, badEnv); err == nil {
 		t.Fatal("expected error for invalid PROXY_LOG_MAX_SIZE_MB")
+	}
+}
+
+func TestPACServiceHandlerEndpoints(t *testing.T) {
+	dir := t.TempDir()
+	gfw := filepath.Join(dir, "gfwlist.txt")
+	domains := filepath.Join(dir, "domains.txt")
+	noproxy := filepath.Join(dir, "noproxy.txt")
+
+	if err := os.WriteFile(gfw, []byte("||google.com\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(domains, []byte("openai.com\n1.1.1.1/32\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(noproxy, []byte(".cn\n10.0.0.0/8\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &pacService{
+		proxy:   "PROXY 127.0.0.1:3128",
+		gfwlist: gfw,
+		domains: domains,
+		noproxy: noproxy,
+	}
+
+	tests := []struct {
+		path        string
+		contentType string
+		contains    []string
+	}{
+		{
+			path:        "/",
+			contentType: "application/x-ns-proxy-autoconfig",
+			contains:    []string{"FindProxyForURL", "\"google.com\"", "\"openai.com\""},
+		},
+		{
+			path:        "/auto-proxy",
+			contentType: "text/plain; charset=utf-8",
+			contains:    []string{"[AutoProxy 0.2.9]", "@@||cn", "||openai.com", "||google.com"},
+		},
+		{
+			path:        "/yellow-dogxy",
+			contentType: "text/plain; charset=utf-8",
+			contains:    []string{"[YellowDogxy Conditions]", "!Ip: 10.0.0.0/8", "!Suffix: cn", "Ip: 1.1.1.1/32", "Suffix: openai.com", "Suffix: google.com"},
+		},
+	}
+
+	for _, tc := range tests {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		rec := httptest.NewRecorder()
+		svc.handler(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected status 200, got %d", tc.path, rec.Code)
+		}
+		if got := rec.Header().Get("Content-Type"); got != tc.contentType {
+			t.Fatalf("%s: expected Content-Type %q, got %q", tc.path, tc.contentType, got)
+		}
+		body := rec.Body.String()
+		for _, want := range tc.contains {
+			if !strings.Contains(body, want) {
+				t.Fatalf("%s: response missing %q:\n%s", tc.path, want, body)
+			}
+		}
 	}
 }

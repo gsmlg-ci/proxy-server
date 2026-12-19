@@ -339,9 +339,11 @@ type pacService struct {
 }
 
 type cachedPAC struct {
-	key     string
-	body    []byte
-	matcher *proxy.DomainMatcher
+	key         string
+	body        []byte
+	autoProxy   []byte
+	yellowDogxy []byte
+	matcher     *proxy.DomainMatcher
 }
 
 func (s *pacService) log() *zap.Logger {
@@ -380,6 +382,8 @@ func (s *pacService) ensureLoaded() (*cachedPAC, error) {
 
 	gfwRules := pacgen.RuleSet{Domains: gfwDomains}
 	pac := []byte(pacgen.GeneratePACWithRules(noproxyRules, customRules, gfwRules, s.proxy))
+	autoProxy := []byte(pacgen.GenerateAutoProxyWithRules(noproxyRules, customRules, gfwRules))
+	yellowDogxy := []byte(pacgen.GenerateYellowDogxyWithRules(noproxyRules, customRules, gfwRules))
 	matcher := proxy.NewRuleMatcher(
 		noproxyRules.Domains,
 		customRules.Domains,
@@ -390,9 +394,11 @@ func (s *pacService) ensureLoaded() (*cachedPAC, error) {
 	)
 
 	entry := &cachedPAC{
-		key:     key,
-		body:    append([]byte(nil), pac...),
-		matcher: matcher,
+		key:         key,
+		body:        append([]byte(nil), pac...),
+		autoProxy:   append([]byte(nil), autoProxy...),
+		yellowDogxy: append([]byte(nil), yellowDogxy...),
+		matcher:     matcher,
 	}
 
 	s.mu.Lock()
@@ -566,7 +572,7 @@ func (s *pacService) handler(w http.ResponseWriter, r *http.Request) {
 		zap.String("path", r.URL.Path),
 	)
 
-	pac, err := s.loadPAC()
+	entry, err := s.ensureLoaded()
 	if err != nil {
 		s.log().Error("failed to generate PAC",
 			zap.String("client", r.RemoteAddr),
@@ -576,9 +582,22 @@ func (s *pacService) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(pac)))
-	_, _ = w.Write(pac)
+	var body []byte
+	contentType := "application/x-ns-proxy-autoconfig"
+	switch r.URL.Path {
+	case "/auto-proxy":
+		body = entry.autoProxy
+		contentType = "text/plain; charset=utf-8"
+	case "/yellow-dogxy":
+		body = entry.yellowDogxy
+		contentType = "text/plain; charset=utf-8"
+	default:
+		body = entry.body
+	}
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+	_, _ = w.Write(body)
 }
 
 func (s *pacService) watchDomains(done <-chan struct{}) {
