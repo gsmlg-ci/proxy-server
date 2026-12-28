@@ -287,3 +287,22 @@ func TestGenerateAutoProxyAndYellowDogxyWithRules(t *testing.T) {
 		t.Fatalf("unexpected YellowDogxy output:\ngot:\n%s\nwant:\n%s", yd, wantYD)
 	}
 }
+
+func TestGeneratePACWithRules_IPv6OnlyCIDRs(t *testing.T) {
+	pac := GeneratePACWithRules(RuleSet{}, ParseRules("fd00::/8"), RuleSet{}, "PROXY 127.0.0.1:3128")
+
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available")
+	}
+	script := pac + `
+const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+assert(FindProxyForURL("https://[fd12::1]/", "[fd12::1]") === "PROXY 127.0.0.1:3128", "fd00::/8");
+assert(FindProxyForURL("https://[2001:db8::1]/", "[2001:db8::1]") === "DIRECT", "unmatched IPv6");
+assert(FindProxyForURL("https://[::ffff:10.1.2.3]/", "[::ffff:10.1.2.3]") === "DIRECT", "embedded IPv4");
+assert(FindProxyForURL("https://example.com/", "example.com") === "DIRECT", "domain without rules");
+`
+	out, err := exec.Command("node", "-e", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("PAC JS runtime check failed: %v\n%s", err, string(out))
+	}
+}
